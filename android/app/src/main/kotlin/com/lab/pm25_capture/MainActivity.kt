@@ -74,6 +74,7 @@ class MainActivity : FlutterActivity() {
             if (item.optString("fingerprint") != android.os.Build.FINGERPRINT ||
                 item.optString("cameraId") != cameraId || item.optString("modelSha256") != current.sha256 ||
                 item.optString("runtimeVersion") != "1.22.0" ||
+                item.optString("ocrPipeline") != SCREEN_PIPELINE ||
                 item.optInt("width") != frame.uprightWidth || item.optInt("height") != frame.uprightHeight) continue
             val period = item.optInt("periodMs")
             val count = item.optInt("roiCount")
@@ -90,6 +91,8 @@ class MainActivity : FlutterActivity() {
     @Volatile private var zoomBarrierNs = 0L
     @Volatile private var zoomInFlight = false
     private var pose: Int? = null
+    @Volatile private var poseEpoch = 0L
+    private var poseChangedNs = 0L
     private val orientationListener by lazy {
         object : OrientationEventListener(this) {
             override fun onOrientationChanged(degrees: Int) {
@@ -97,11 +100,16 @@ class MainActivity : FlutterActivity() {
                 val quadrant = ((degrees + 45) / 90) % 4
                 val distance = (degrees - quadrant * 90 + 360) % 360
                 if (pose != null && distance in 31..329) return
-                pose = when (quadrant) {
+                val next = when (quadrant) {
                     1 -> Surface.ROTATION_270
                     2 -> Surface.ROTATION_180
                     3 -> Surface.ROTATION_90
                     else -> Surface.ROTATION_0
+                }
+                if (next != pose) {
+                    pose = next
+                    poseChangedNs = SystemClock.elapsedRealtimeNanos()
+                    poseEpoch++
                 }
             }
         }
@@ -109,6 +117,8 @@ class MainActivity : FlutterActivity() {
     override fun onResume() {
         super.onResume()
         pose = null
+        poseChangedNs = SystemClock.elapsedRealtimeNanos()
+        poseEpoch++
         if (orientationListener.canDetectOrientation()) orientationListener.enable()
     }
     override fun onPause() {
@@ -134,6 +144,7 @@ class MainActivity : FlutterActivity() {
     @Volatile private var modelLoading = false
     @Volatile private var modelProblem: String? = null
     @Volatile private var model: RecModel? = null
+    @Volatile private var modelInitializationMs: Long? = null
     private val modelAvailable get() = model != null
     private var probeRunning = false
 
@@ -143,8 +154,11 @@ class MainActivity : FlutterActivity() {
         modelProblem = null
         modelLoading = true
         worker.execute {
+            val started = SystemClock.elapsedRealtime()
             try {
-                model = RecModel(assets)
+                val loaded = RecModel(assets)
+                modelInitializationMs = SystemClock.elapsedRealtime() - started
+                model = loaded
             } catch (e: Exception) {
                 reportModelLoadFailure(e)
             } catch (e: LinkageError) {
@@ -222,7 +236,7 @@ class MainActivity : FlutterActivity() {
         val storage = storageReady()
         val capacities = capacities()
         // The analysis/ROI coordinate system stays locked to rotation 0.
-        // The preview texture and the editable ROI share the same display delta.
+        // The texture is canonical; Flutter may rotate it for monitoring only.
         val cameraInfo = boundCamera?.cameraInfo
         val turns = currentDisplayTurns()
         val frame = latest
@@ -250,8 +264,8 @@ class MainActivity : FlutterActivity() {
             "exposureMax" to exposure?.takeIf { it.isExposureCompensationSupported }?.exposureCompensationRange?.upper,
             "exposureIndex" to exposure?.exposureCompensationIndex,
             "exposureStep" to exposure?.exposureCompensationStep?.toDouble(),
-            "modelAvailable" to modelAvailable, "modelLoading" to modelLoading, "modelProblem" to modelProblem,
-            "modelVersion" to model?.version, "modelSha256" to model?.sha256, "dictionarySha256" to model?.dictionarySha256, "runtimeVersion" to "1.22.0",
+            "modelAvailable" to modelAvailable, "modelLoading" to modelLoading, "modelProblem" to modelProblem, "modelInitializationMs" to modelInitializationMs,
+            "ocrPipeline" to SCREEN_PIPELINE, "modelVersion" to model?.version, "modelSha256" to model?.sha256, "dictionarySha256" to model?.dictionarySha256, "runtimeVersion" to "1.22.0",
             "sessionId" to generation, "afState" to af, "aeState" to ae, "locked" to locked,
             "cameraId" to activeLens?.key,
             "fingerprint" to android.os.Build.FINGERPRINT, "analysisWidth" to latest?.uprightWidth, "analysisHeight" to latest?.uprightHeight,
@@ -599,9 +613,18 @@ class MainActivity : FlutterActivity() {
         probeRunning = true
         worker.execute {
             val sample = runCatching {
-                val reading = rec.recognize(frame, roi, turns)
+                fun evaluate(enhanced: Boolean): Map<String, Any> {
+                    val start = SystemClock.elapsedRealtimeNanos()
+                    val cpu = SystemClock.currentThreadTimeMillis()
+                    val reading = rec.recognize(frame, roi, turns, enhanced)
+                    return reading + mapOf("elapsedUs" to (SystemClock.elapsedRealtimeNanos() - start) / 1000,
+                        "workerCpuMs" to SystemClock.currentThreadTimeMillis() - cpu)
+                }
+                val reading = evaluate(false)
+                val enhanced = evaluate(true)
                 val png = frame.diagnosticCrop(roi, turns)
                 reading + mapOf("image" to png, "frame" to info, "timestampMs" to frame.timestamp,
+                    "bandBalance" to enhanced, "modelInitializationMs" to modelInitializationMs,
                     "modelSha256" to rec.sha256, "runtimeVersion" to "1.22.0")
             }
             runOnUiThread {
@@ -673,37 +696,80 @@ class MainActivity : FlutterActivity() {
             result.error("invalid_sample", "ROI 或采样预算无效", null); return
         }
         if (probeRunning) { result.error("busy", "REC 正在运行", null); return }
-        if (zoomInFlight || !recentForOcr(frame) || frame.sensorTimeNs <= lastSampleSensorNs) {
+        if (zoomInFlight || !recentForOcr(frame) || frame.sensorTimeNs <= lastSampleSensorNs ||
+            frame.receivedNs < poseChangedNs || (frame.realtimeSensor && frame.sensorTimeNs < poseChangedNs)) {
             result.error("stale_frame", "拒绝旧帧或重复帧", null); return
         }
         lastSampleSensorNs = frame.sensorTimeNs
-        val sampledAtNs = SystemClock.elapsedRealtimeNanos()
         val snapshot = args["saveSnapshot"] == true
         val low = (args["low"] as? Number)?.toDouble() ?: .60
         probeRunning = true
         val deadline = SystemClock.elapsedRealtime() + budget
         val turns = currentDisplayTurns()
+        val epoch = poseEpoch
         worker.execute {
             val readings = mutableListOf<Map<String, Any>>()
-            for (roi in rois) {
-                if (generation != token || SystemClock.elapsedRealtime() >= deadline) break
-                val region = requireNotNull(roi)
-                val reading = rec.recognize(frame, region, turns).let { row ->
-                    val imageDiagnostics = row["diagnostics"] as? Map<*, *> ?: emptyMap<Any, Any>()
-                    row + ("diagnostics" to (imageDiagnostics + diagnostics(frame, turns, sampledAtNs)))
+            // Two unequal minimum gaps reduce repeatedly sampling the same
+            // refresh phase. Never reuse a previous round's camera image.
+            val frames = mutableListOf(frame)
+            val frameCutoff = minOf(deadline, SystemClock.elapsedRealtime() + 220)
+            for (gapMs in listOf(47L, 73L)) {
+                val previous = frames.last()
+                var found: LumaFrame? = null
+                while (generation == token && poseEpoch == epoch && SystemClock.elapsedRealtime() < frameCutoff) {
+                    val next = latest
+                    if (next != null && next.sensorTimeNs - previous.sensorTimeNs >= gapMs * 1_000_000 &&
+                        next.sensorTimeNs - frame.sensorTimeNs <= 250_000_000 &&
+                        next.width == frame.width && next.height == frame.height && next.rotation == frame.rotation &&
+                        recentForOcr(next)) {
+                        found = next
+                        break
+                    }
+                    SystemClock.sleep(4)
                 }
-                val value = (reading["text"] as String).toDoubleOrNull()
-                val failed = reading["error"] != null || value == null || !value.isFinite() || (reading["confidence"] as Number).toDouble() < low
-                readings.add(if (snapshot && failed) reading + (frame.snapshot(region, turns)?.let { mapOf("snapshot" to it) } ?: emptyMap()) else reading)
+                if (found == null) break
+                frames.add(found)
+            }
+            val roundTime = frames[frames.size / 2].timestamp
+            for (roi in rois) {
+                if (generation != token || poseEpoch != epoch || SystemClock.elapsedRealtime() >= deadline) break
+                val region = requireNotNull(roi)
+                val frameMillis = mutableListOf<Long>()
+                val sampledAt = mutableListOf<Long>()
+                val candidates = frames.map { source ->
+                    val started = SystemClock.elapsedRealtimeNanos()
+                    sampledAt.add(started)
+                    val row = if (SystemClock.elapsedRealtime() < deadline) rec.recognize(source, region, turns)
+                        else mapOf("text" to "", "confidence" to 0.0, "error" to "识别超时")
+                    frameMillis.add((SystemClock.elapsedRealtimeNanos() - started) / 1_000_000)
+                    row
+                }
+                val decision = ScreenReadConsensus.decide(candidates.map { row ->
+                    ScreenReadConsensus.Candidate(row["text"] as String, (row["confidence"] as Number).toDouble(), row["error"] == null)
+                }, low)
+                val index = decision.winner.coerceAtLeast(0)
+                val candidate = candidates[index]
+                val chosen = frames[index]
+                val imageDiagnostics = candidate["diagnostics"] as? Map<*, *> ?: emptyMap<Any, Any>()
+                val info = imageDiagnostics + diagnostics(chosen, turns, sampledAt[index]) + mapOf(
+                    "ocrPipeline" to SCREEN_PIPELINE, "frameOcrMs" to frameMillis,
+                    "burstSpanMs" to (frames.last().sensorTimeNs - frame.sensorTimeNs) / 1_000_000,
+                    "candidates" to candidates.map { it.filterKeys { key -> key in setOf("text", "confidence", "error") } },
+                    "votes" to decision.votes)
+                val reading = if (decision.winner >= 0) candidate + ("diagnostics" to info)
+                    else mapOf("deviceId" to region["deviceId"] as String, "text" to (candidate["text"] as String),
+                        "confidence" to 0.0, "error" to requireNotNull(decision.reason), "diagnostics" to info)
+                readings.add(if (snapshot && decision.winner < 0) reading + (chosen.snapshot(region, turns)?.let { mapOf("snapshot" to it) } ?: emptyMap()) else reading)
             }
             runOnUiThread {
                 probeRunning = false
+                if (generation == token) lastSampleSensorNs = frames.last().sensorTimeNs
                 when {
                     generation != token || !freshFrame() -> result.error("camera_lost", "相机会话已失效", null)
-                    turns != currentDisplayTurns() -> result.error("orientation_changed", "采样期间方向变化，丢弃本轮", null)
+                    poseEpoch != epoch || turns != currentDisplayTurns() -> result.error("orientation_changed", "采样期间方向变化，丢弃本轮", null)
                     !locked -> result.error("lock_lost", "采样期间 AF/AE 锁定失效", null)
                     readings.size != rois.size || SystemClock.elapsedRealtime() >= deadline -> result.error("sample_timeout", "识别超时", null)
-                    else -> result.success(mapOf("timestampMs" to frame.timestamp, "readings" to readings))
+                    else -> result.success(mapOf("timestampMs" to roundTime, "readings" to readings))
                 }
             }
         }

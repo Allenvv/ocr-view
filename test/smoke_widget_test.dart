@@ -63,7 +63,7 @@ void main() {
   }
 
   testWidgets(
-    'portrait trend fullscreen rotates only the chart route content',
+    'portrait fullscreen fallback respects window insets without fake rotation',
     (tester) async {
       final store = FixtureStore();
       addTearDown(store.close);
@@ -71,6 +71,12 @@ void main() {
       tester.view.physicalSize = const Size(420, 810);
       addTearDown(tester.view.resetDevicePixelRatio);
       addTearDown(tester.view.resetPhysicalSize);
+      tester.view.padding = const FakeViewPadding(
+        top: 36,
+        right: 28,
+        bottom: 34,
+      );
+      addTearDown(tester.view.resetPadding);
       await tester.pumpWidget(
         MaterialApp(
           home: BatchPage(store, {
@@ -90,7 +96,9 @@ void main() {
         of: close,
         matching: find.byType(RotatedBox),
       );
-      expect(tester.widget<RotatedBox>(rotator).quarterTurns, 1);
+      expect(rotator, findsNothing);
+      expect(tester.getRect(close).top, greaterThanOrEqualTo(36));
+      expect(tester.getRect(close).right, lessThanOrEqualTo(420 - 28));
       expect(tester.view.physicalSize, const Size(420, 810));
       await tester.tap(close);
       await tester.pumpAndSettle();
@@ -100,6 +108,52 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  testWidgets('live landscape fullscreen reserves equal safe columns', (
+    tester,
+  ) async {
+    final store = FixtureStore();
+    addTearDown(store.close);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(880, 400);
+    tester.view.padding = const FakeViewPadding(
+      left: 40,
+      top: 20,
+      right: 32,
+      bottom: 28,
+    );
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetPadding);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: BatchPage(store, {
+          'id': 'LIVE',
+          'status': 1,
+          'rois': '[]',
+          'config': '{}',
+        }),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byTooltip('全屏查看趋势'));
+    await tester.tap(find.byTooltip('全屏查看趋势'));
+    await tester.pumpAndSettle();
+    final cards = find.byType(Card);
+    expect(cards, findsNWidgets(2));
+    final left = tester.getRect(cards.first);
+    final right = tester.getRect(cards.last);
+    expect(left.width, closeTo(right.width, .01));
+    expect(left.right, lessThan(right.left));
+    expect(left.left, greaterThan(40));
+    expect(right.right, lessThan(880 - 32));
+    expect(right.bottom, lessThan(400 - 28));
+    expect(find.text('实时相机'), findsOneWidget);
+    await tester.tap(find.byTooltip('退出全屏'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets('creation dialog has only one field and opens the ROI editor', (
     tester,

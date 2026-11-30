@@ -13,6 +13,7 @@ class CameraState {
   int? get texture => data['textureId'] as int?;
   double get aspect =>
       (data['width'] as num? ?? 16) / (data['height'] as num? ?? 9);
+  double get canonicalAspect => turns.isOdd ? 1 / aspect : aspect;
   String get description => data['message'] as String? ?? '无相机信息';
   CameraState get withReady => CameraState({...data, 'ready': true});
   bool get probeSupported => data['probeSupported'] == true;

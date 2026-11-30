@@ -52,7 +52,36 @@ internal class RecModel(private val assets: AssetManager) : AutoCloseable {
     private val tensor = FloatArray(3*planeSize)
     private fun normalize(color: Int) = ((color/255.0-mean)/scale).toFloat()
     private val numeric = Regex("(?:[0-9]+(?:\\.[0-9]+)?|\\.[0-9]+)")
-    fun recognize(frame: LumaFrame, roi: Map<*,*>, displayTurns: Int): Map<String,Any> {
+    // Experimental stripe compensation for paired diagnostics only. Act on
+    // the sensor-row axis after the crop has been turned for reading. Bounded
+    // common RGB offsets preserve colour and do not create missing segments.
+    private fun balanceBands(resizedWidth: Int, alongColumns: Boolean) {
+        val count = if (alongColumns) resizedWidth else h
+        val span = if (alongColumns) h else resizedWidth
+        if (count < 5 || span < 5) return
+        fun index(band: Int, i: Int) = if (alongColumns) i * w + band else band * w + i
+        val means = FloatArray(count) { band ->
+            var total = 0f
+            for (i in 0 until span) {
+                val p = index(band, i)
+                total += .114f * tensor[p] + .587f * tensor[planeSize + p] + .299f * tensor[2 * planeSize + p]
+            }
+            total / span
+        }
+        for (band in 0 until count) {
+            val a = (band - 4).coerceAtLeast(0)
+            val b = (band + 4).coerceAtMost(count - 1)
+            var smooth = 0f
+            for (j in a..b) smooth += means[j]
+            val offset = ((smooth / (b - a + 1) - means[band]) * .65f).coerceIn(-.18f, .18f)
+            for (i in 0 until span) for (channel in 0..2) {
+                val p = channel * planeSize + index(band, i)
+                tensor[p] = (tensor[p] + offset).coerceIn(-1f, 1f)
+            }
+        }
+    }
+
+    fun recognize(frame: LumaFrame, roi: Map<*,*>, displayTurns: Int, bandBalance: Boolean = false): Map<String,Any> {
         val id = roi["deviceId"] as String
         val diagnostics = mutableMapOf<String, Any>()
         return try {
@@ -89,6 +118,7 @@ internal class RecModel(private val assets: AssetManager) : AutoCloseable {
             }
             diagnostics["lumaP05"] = percentile(5)
             diagnostics["lumaP95"] = percentile(95)
+            if (bandBalance) balanceBands(resizedWidth, (frame.rotation / 90 + displayTurns) % 2 != 0)
             OnnxTensor.createTensor(environment, FloatBuffer.wrap(tensor),longArrayOf(1,3,h.toLong(),w.toLong())).use { value ->
                 session.run(mapOf(input to value)).use { result ->
                     val steps=(result[0].value as Array<*>).single() as Array<*>

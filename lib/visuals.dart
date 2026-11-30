@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart';
 import 'domain.dart';
@@ -9,6 +10,8 @@ class RoiCanvas extends StatelessWidget {
   final int? texture;
   final double aspect;
   final int turns, bufferTurns;
+  final bool cover;
+  final int guideTurns;
   final List<num>? crop;
   final bool demo;
   final ValueChanged<int> onSelect;
@@ -26,6 +29,8 @@ class RoiCanvas extends StatelessWidget {
     required this.texture,
     required this.aspect,
     this.turns = 0,
+    this.cover = false,
+    this.guideTurns = 0,
     this.bufferTurns = 0,
     this.crop,
     required this.demo,
@@ -39,66 +44,88 @@ class RoiCanvas extends StatelessWidget {
     this.focusSuccess,
   });
   @override
-  Widget build(BuildContext context) => Center(
-    child: AspectRatio(
-      aspectRatio: aspect,
-      child: LayoutBuilder(
-        builder: (context, box) {
-          Offset normalized(Offset p) => Offset(
-            (p.dx / box.maxWidth).clamp(0, 1),
-            (p.dy / box.maxHeight).clamp(0, 1),
-          );
-          String nextId() {
-            for (var i = 1; ; i++) {
-              final id = 'DEV${i.toString().padLeft(2, '0')}';
-              if (rois.every((r) => r.device.toUpperCase() != id)) return id;
-            }
+  Widget build(BuildContext context) {
+    final content = LayoutBuilder(
+      builder: (context, box) {
+        Offset normalized(Offset p) => Offset(
+          (p.dx / box.maxWidth).clamp(0, 1),
+          (p.dy / box.maxHeight).clamp(0, 1),
+        );
+        String nextId() {
+          for (var i = 1; ; i++) {
+            final id = 'DEV${i.toString().padLeft(2, '0')}';
+            if (rois.every((r) => r.device.toUpperCase() != id)) return id;
           }
+        }
 
-          Offset rotatePoint(Offset p, int count) => switch (count % 4) {
-            1 => Offset(1 - p.dy, p.dx),
-            2 => Offset(1 - p.dx, 1 - p.dy),
-            3 => Offset(p.dy, 1 - p.dx),
-            _ => p,
-          };
-          return _InteractiveCanvas(
-            key: ValueKey((
-              turns,
-              bufferTurns,
-              box.maxWidth,
-              box.maxHeight,
-              texture,
-              crop?.join(','),
-              demo,
-            )),
-            rois: [for (final r in rois) rotateRoi(r, turns)],
-            selected: selected,
-            boxSize: Size(box.maxWidth, box.maxHeight),
-            textureTurns: turns + bufferTurns,
-            crop: crop,
-            texture: texture,
-            demo: demo,
-            onSelect: onSelect,
-            liveLabels: liveLabels,
-            onZoomStart: onZoomStart,
-            onZoom: onZoom,
-            onFocus: onFocus == null
-                ? null
-                : (p) => onFocus!(rotatePoint(p, -turns)),
-            focusPoint: focusPoint == null
-                ? null
-                : rotatePoint(focusPoint!, turns),
-            focusSuccess: focusSuccess,
-            project: normalized,
-            onChange: onChange == null
-                ? null
-                : (i, r) => onChange!(i, rotateRoi(r, -turns)),
-            nextId: nextId,
-          );
-        },
-      ),
-    ),
-  );
+        Offset rotatePoint(Offset p, int count) => switch (count % 4) {
+          1 => Offset(1 - p.dy, p.dx),
+          2 => Offset(1 - p.dx, 1 - p.dy),
+          3 => Offset(p.dy, 1 - p.dx),
+          _ => p,
+        };
+        return _InteractiveCanvas(
+          key: ValueKey((
+            turns,
+            bufferTurns,
+            box.maxWidth,
+            box.maxHeight,
+            texture,
+            crop?.join(','),
+            demo,
+          )),
+          rois: [for (final r in rois) rotateRoi(r, turns)],
+          selected: selected,
+          boxSize: Size(box.maxWidth, box.maxHeight),
+          textureTurns: turns + bufferTurns,
+          guideTurns: guideTurns,
+          crop: crop,
+          texture: texture,
+          demo: demo,
+          onSelect: onSelect,
+          liveLabels: liveLabels,
+          onZoomStart: onZoomStart,
+          onZoom: onZoom,
+          onFocus: onFocus == null
+              ? null
+              : (p) => onFocus!(rotatePoint(p, -turns)),
+          focusPoint: focusPoint == null
+              ? null
+              : rotatePoint(focusPoint!, turns),
+          focusSuccess: focusSuccess,
+          project: normalized,
+          onChange: onChange == null
+              ? null
+              : (i, r) => onChange!(i, rotateRoi(r, -turns)),
+          nextId: nextId,
+        );
+      },
+    );
+    if (!cover) {
+      return Center(
+        child: AspectRatio(aspectRatio: aspect, child: content),
+      );
+    }
+    return LayoutBuilder(
+      builder: (context, bounds) {
+        // Texture, touch and overlay share the same cover rectangle. Only the
+        // visible part is editable; persisted coordinates are in the full frame.
+        final width = bounds.maxWidth < bounds.maxHeight * aspect
+            ? bounds.maxHeight * aspect
+            : bounds.maxWidth;
+        final height = width / aspect;
+        return ClipRect(
+          child: OverflowBox(
+            minWidth: width,
+            maxWidth: width,
+            minHeight: height,
+            maxHeight: height,
+            child: content,
+          ),
+        );
+      },
+    );
+  }
 }
 
 class _InteractiveCanvas extends StatefulWidget {
@@ -107,7 +134,7 @@ class _InteractiveCanvas extends StatefulWidget {
   final int? texture;
   final bool demo;
   final Size boxSize;
-  final int textureTurns;
+  final int textureTurns, guideTurns;
   final List<num>? crop;
   final ValueChanged<int> onSelect;
   final void Function(int, Roi)? onChange;
@@ -123,6 +150,7 @@ class _InteractiveCanvas extends StatefulWidget {
     super.key,
     required this.boxSize,
     required this.textureTurns,
+    required this.guideTurns,
     required this.crop,
     required this.rois,
     required this.selected,
@@ -328,6 +356,7 @@ class _InteractiveCanvasState extends State<_InteractiveCanvas> {
               index,
               Theme.of(context).textTheme.bodyMedium?.fontFamily,
               widget.liveLabels != null,
+              widget.guideTurns,
             ),
           ),
           if (widget.liveLabels case final labels?)
@@ -470,6 +499,7 @@ class _RoiPaint extends CustomPainter {
   final int index;
   final String? fontFamily;
   final bool hideLabels;
+  final int guideTurns;
   _RoiPaint(
     this.list,
     this.selected,
@@ -477,6 +507,7 @@ class _RoiPaint extends CustomPainter {
     this.index,
     this.fontFamily,
     this.hideLabels,
+    this.guideTurns,
   );
   @override
   void paint(Canvas canvas, Size size) {
@@ -519,7 +550,20 @@ class _RoiPaint extends CustomPainter {
         ),
         textDirection: TextDirection.ltr,
       )..layout(maxWidth: (size.width - rect.left).clamp(0, size.width));
-      tp.paint(canvas, rect.topLeft + const Offset(3, 3));
+      // Rotate the guide in place, not the sensor-space crop. Choose the
+      // corner that keeps the label inside the selected region after rotation.
+      final turn = guideTurns % 4;
+      final pivot = [
+        rect.topLeft,
+        rect.topRight,
+        rect.bottomRight,
+        rect.bottomLeft,
+      ][turn];
+      canvas.save();
+      canvas.translate(pivot.dx, pivot.dy);
+      canvas.rotate(turn * math.pi / 2);
+      tp.paint(canvas, const Offset(3, 3));
+      canvas.restore();
       tp.dispose();
     }
 
@@ -536,7 +580,8 @@ class _RoiPaint extends CustomPainter {
       draft != old.draft ||
       index != old.index ||
       fontFamily != old.fontFamily ||
-      hideLabels != old.hideLabels;
+      hideLabels != old.hideLabels ||
+      guideTurns != old.guideTurns;
 }
 
 class TrendChart extends StatelessWidget {

@@ -25,11 +25,15 @@ def main():
             parser.error(f'Not a PNG: {path}')
         ocr = data['ocr']
         frame = ocr['frame']
+        band = ocr.get('bandBalance') or {}
         samples.append((f'roi-{len(samples) + 1:06}.png', png, [
             truth, path.name, data.get('conditions'), data['roi']['deviceId'], ocr.get('text'),
             ocr.get('confidence'), ocr.get('error'), ocr.get('timestampMs'),
             frame.get('exposureNs'), frame.get('iso'), frame.get('antiBanding'),
-            data.get('lowThreshold'), data.get('highThreshold')]))
+            data.get('lowThreshold'), data.get('highThreshold'),
+            ocr.get('elapsedUs'), band.get('text'), band.get('confidence'), band.get('error'),
+            band.get('elapsedUs'), ocr.get('workerCpuMs'), band.get('workerCpuMs'),
+            ocr.get('modelInitializationMs'), ocr.get('modelSha256')]))
     if not samples:
         parser.error('No exported PM25-sample-*.json files')
     args.output.mkdir(parents=True, exist_ok=False)
@@ -37,7 +41,9 @@ def main():
         writer = csv.writer(output)
         writer.writerow(['image', 'truth', 'sample', 'conditions', 'device_id', 'on_device_text',
                          'confidence', 'error', 'timestamp_ms', 'exposure_ns', 'iso', 'antibanding',
-                         'low_threshold', 'high_threshold'])
+                         'low_threshold', 'high_threshold', 'raw_elapsed_us', 'band_text', 'band_confidence',
+                         'band_error', 'band_elapsed_us', 'raw_worker_cpu_ms', 'band_worker_cpu_ms',
+                         'model_initialization_ms', 'model_sha256'])
         for name, payload, row in samples:
             (args.output / name).write_bytes(payload)
             writer.writerow([name, *row])

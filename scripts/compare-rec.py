@@ -4,7 +4,9 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import re
+import time
 from collections import Counter
 from decimal import Decimal
 from pathlib import Path
@@ -29,8 +31,9 @@ def load_bundle(folder):
         raise ValueError(f'{folder}: dictionary and class count differ')
     options = ort.SessionOptions()
     options.intra_op_num_threads = 1
+    started = time.perf_counter()
     session = ort.InferenceSession(str(folder / 'rec.onnx'), options, providers=['CPUExecutionProvider'])
-    return cfg, dictionary, session
+    return cfg, dictionary, session, (time.perf_counter() - started) * 1000
 
 
 def decode(probabilities, dictionary):
@@ -56,7 +59,7 @@ def predict(bundle, image_path):
     import numpy as np
     from PIL import Image
 
-    cfg, dictionary, session = bundle
+    cfg, dictionary, session, _ = bundle
     with Image.open(image_path) as original:
         rgb = original.convert('RGB')
         w = min(cfg['width'], max(1, math.ceil(cfg['height'] * rgb.width / rgb.height)))
@@ -75,6 +78,10 @@ def verdict(text, confidence, truth, low):
     if text == truth:
         return 'exact'
     return 'format_only' if Decimal(text) == Decimal(truth) else 'wrong'
+
+
+def p95(values):
+    return sorted(values)[math.ceil(len(values) * .95) - 1] if values else None
 
 
 def main():
@@ -97,22 +104,48 @@ def main():
         paths['candidate'] = args.candidate
     bundles = {key: load_bundle(folder) for key, folder in paths.items()}
     summary = {key: Counter() for key in bundles}
+    timings = {key: [] for key in bundles}
+    paired = {key: Counter() for key in ('on_device_raw', 'on_device_band_balance')}
+    paired_timings = {key: [] for key in paired}
     with args.out.open('w', encoding='utf-8', newline='') as target:
         writer = csv.writer(target)
-        writer.writerow(['image', 'truth', 'model', 'raw', 'confidence', 'verdict', 'automatic'])
+        writer.writerow(['image', 'truth', 'model', 'raw', 'confidence', 'verdict', 'automatic', 'elapsed_ms'])
         for image, truth in samples:
             for key, bundle in bundles.items():
+                started = time.perf_counter()
                 text, confidence = predict(bundle, args.samples.parent / image)
+                elapsed = (time.perf_counter() - started) * 1000
+                timings[key].append(elapsed)
                 result = verdict(text, confidence, truth, args.low)
                 accepted = result not in ('failed', 'low_confidence') and confidence >= args.high
                 summary[key][result] += 1
                 summary[key]['automatic'] += accepted
                 summary[key]['automatic_numeric_correct'] += accepted and result in ('exact', 'format_only')
-                writer.writerow([image, truth, key, text, f'{confidence:.6f}', result, int(accepted)])
+                writer.writerow([image, truth, key, text, f'{confidence:.6f}', result, int(accepted), f'{elapsed:.3f}'])
+    # Only compare exports with both variants present, on the very same frames.
+    with args.samples.open(encoding='utf-8-sig', newline='') as source:
+        for row in csv.DictReader(source):
+            if not row.get('band_elapsed_us') or not row.get('raw_elapsed_us'):
+                continue
+            for key, fields in zip(paired, [('on_device_text', 'confidence', 'error', 'raw_elapsed_us'),
+                                            ('band_text', 'band_confidence', 'band_error', 'band_elapsed_us')]):
+                text, confidence, error, elapsed = (row[field] for field in fields)
+                result = 'failed' if error else verdict(text, float(confidence), row['truth'], args.low)
+                paired[key][result] += 1
+                paired_timings[key].append(float(elapsed) / 1000)
+    for key, counter in paired.items():
+        n = sum(counter.values())
+        if n:
+            print(json.dumps(dict(model=key, samples=n, counts=dict(counter), exact_rate=counter['exact']/n,
+                                  wrong_rate=counter['wrong']/n, failure_rate=counter['failed']/n,
+                                  low_confidence_rate=counter['low_confidence']/n,
+                                  frame_p95_ms=p95(paired_timings[key]))))
     for key, counter in summary.items():
         n = len(samples)
         print(json.dumps(dict(model=key, sha256=bundles[key][0]['sha256'], samples=n,
                               counts=dict(counter), exact_rate=counter['exact']/n,
+                              desktop_wall_p95_ms=p95(timings[key]), session_init_ms=bundles[key][3],
+                              weight_bytes=(paths[key] / 'rec.onnx').stat().st_size,
                               numeric_correct_rate=(counter['exact']+counter['format_only'])/n,
                               wrong_rate=counter['wrong']/n, failure_rate=counter['failed']/n,
                               low_confidence_rate=counter['low_confidence']/n,

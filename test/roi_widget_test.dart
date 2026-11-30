@@ -78,6 +78,58 @@ void main() {
     );
   }
 
+  testWidgets('editor cover keeps texture and touch fixed as guides turn', (
+    tester,
+  ) async {
+    Offset? point;
+    Future<void> show(int turns) => tester.pumpWidget(
+      MaterialApp(
+        home: Center(
+          child: SizedBox(
+            width: 280,
+            height: 570,
+            child: RoiCanvas(
+              aspect: 9 / 16,
+              cover: true,
+              guideTurns: turns,
+              texture: 123,
+              demo: false,
+              rois: const [Roi('DEV01', .2, .3, .5, .5)],
+              selected: 0,
+              onSelect: (_) {},
+              onFocus: (value) => point = value,
+            ),
+          ),
+        ),
+      ),
+    );
+    await show(0);
+    final texture = find.byType(Texture);
+    final base = tester.getRect(texture);
+    expect(base.height, 570);
+    expect(base.width, greaterThan(280));
+    final tap = base.topLeft + Offset(base.width * .25, base.height * .4);
+    await tester.tapAt(tap);
+    expect(point!.dx, closeTo(.25, .001));
+    expect(point!.dy, closeTo(.4, .001));
+    for (final turns in [1, 3, 0]) {
+      await show(turns);
+      expect(tester.getRect(texture), base);
+      expect(
+        tester
+            .widget<RotatedBox>(
+              find.ancestor(of: texture, matching: find.byType(RotatedBox)),
+            )
+            .quarterTurns,
+        0,
+      );
+      point = null;
+      await tester.tapAt(tap);
+      expect(point!.dx, closeTo(.25, .001));
+      expect(point!.dy, closeTo(.4, .001));
+    }
+  });
+
   testWidgets('focus taps use the inverse viewport transform', (tester) async {
     Offset? actual;
     await tester.pumpWidget(

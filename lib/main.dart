@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/services.dart' show DeviceOrientation, SystemChrome;
 import 'capture.dart';
 import 'domain.dart';
 import 'store.dart';
@@ -447,6 +448,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
   int selected = -1, page = 0, from = 0, to = 1, zoom = 1, back = 0;
   String filter = 'all';
   bool busy = false, table = false, leaving = false, trendFullscreen = false;
+  List<DeviceOrientation> orientationPolicy = const [];
   bool adjusting = false, sendingExposure = false, sendingZoom = false;
   double? pinchBase, wantedZoom;
   int? wantedExposure;
@@ -465,6 +467,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     batch = widget.initial;
+    updateOrientationPolicy();
     rois = Store.decodeRois(batch['rois']);
     unawaited(
       run(() async {
@@ -646,6 +649,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
         }
       },
     );
+    updateOrientationPolicy();
     loop!.resume();
     await reload();
   }
@@ -674,8 +678,34 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
     }
   }
 
+  void updateOrientationPolicy({bool reset = false}) {
+    final List<DeviceOrientation> next = reset
+        ? const []
+        : trendFullscreen
+        ? const [
+            DeviceOrientation.landscapeLeft,
+            DeviceOrientation.landscapeRight,
+          ]
+        : status == 0
+        ? const [DeviceOrientation.portraitUp]
+        : const [];
+    if (listEquals(orientationPolicy, next)) return;
+    orientationPolicy = next;
+    // Desktop and OS configurations that ignore orientation requests still
+    // receive a responsive layout; no artificial rotation of system insets.
+    if (Platform.isAndroid || Platform.isIOS) {
+      unawaited(SystemChrome.setPreferredOrientations(next));
+    }
+  }
+
+  void showTrendFullscreen(bool show) {
+    setState(() => trendFullscreen = show);
+    updateOrientationPolicy();
+  }
+
   @override
   void dispose() {
+    updateOrientationPolicy(reset: true);
     cameraPoll?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     final current = loop;
@@ -1047,13 +1077,13 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
       state?.data['ready'] != true &&
       state!.withReady.allows(rois, config.period);
 
-  Widget liveCameraCard() {
-    final current = loop!;
+  Widget liveCameraCard({bool fullscreen = false}) {
+    final current = loop;
     final labels = <String, String>{};
     for (final roi in rois) {
-      final row = current.latestRound[roi.device];
+      final row = current?.latestRound[roi.device];
       final value = row?['value'] as num?;
-      labels[roi.device] = !current.active
+      labels[roi.device] = current == null || !current.active
           ? '已暂停'
           : current.droppedLatest || row?['status'] == 'failed'
           ? '识别失败'
@@ -1061,30 +1091,38 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
           ? '等待采样'
           : '${row?['text'] ?? value}${row?['status'] == 'review' ? '（待复核）' : ''}';
     }
+    final view = camera?.texture == null
+        ? const Center(child: Text('暂未收到相机画面'))
+        : RoiCanvas(
+            rois: rois,
+            selected: -1,
+            texture: camera?.texture,
+            aspect: camera?.aspect ?? 9 / 16,
+            turns: camera?.turns ?? 0,
+            bufferTurns: camera?.bufferTurns ?? 0,
+            crop: camera?.crop,
+            demo: false,
+            onSelect: (_) {},
+            liveLabels: labels,
+          );
     return Card(
+      margin: fullscreen ? EdgeInsets.zero : null,
       child: Padding(
         padding: const EdgeInsets.all(12),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Text('实时相机', style: Theme.of(context).textTheme.titleLarge),
-            if (camera?.previewDescription case final details?) Text(details),
+            if (!fullscreen)
+              if (camera?.previewDescription case final details?) Text(details),
             const SizedBox(height: 8),
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 420),
-              child: RoiCanvas(
-                rois: rois,
-                selected: -1,
-                texture: camera?.texture,
-                aspect: camera?.aspect ?? 9 / 16,
-                turns: camera?.turns ?? 0,
-                bufferTurns: camera?.bufferTurns ?? 0,
-                crop: camera?.crop,
-                demo: false,
-                onSelect: (_) {},
-                liveLabels: labels,
+            if (fullscreen)
+              Expanded(child: view)
+            else
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 420),
+                child: view,
               ),
-            ),
           ],
         ),
       ),
@@ -1413,8 +1451,9 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
               texture: camera?.texture,
               aspect: demo || camera?.texture == null
                   ? box.maxWidth / box.maxHeight
-                  : camera!.aspect,
-              turns: demo ? 0 : camera?.turns ?? 0,
+                  : camera!.canonicalAspect,
+              cover: true,
+              guideTurns: demo ? 0 : -(camera?.turns ?? 0),
               bufferTurns: camera?.bufferTurns ?? 0,
               crop: camera?.crop,
               demo: demo,
@@ -1582,70 +1621,76 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
     ),
   );
 
-  Widget fullscreenTrend() => LayoutBuilder(
-    builder: (context, bounds) => RotatedBox(
-      quarterTurns: bounds.maxHeight > bounds.maxWidth ? 1 : 0,
-      child: Scaffold(
-        appBar: AppBar(
-          leading: IconButton(
-            tooltip: '退出全屏',
-            icon: const Icon(Icons.close_rounded),
-            onPressed: () => setState(() => trendFullscreen = false),
-          ),
-          title: const Text('PM2.5 浓度趋势 · µg/m³'),
-          actions: [
-            if (camera?.texture case final int textureId when status == 1)
-              // Keep consuming camera buffers without changing the session or device pose.
-              SizedBox(
-                width: 42,
-                child: Center(
-                  child: SizedBox.square(
-                    dimension: 24,
-                    child: RotatedBox(
-                      quarterTurns: camera!.turns + camera!.bufferTurns,
-                      child: Texture(
-                        textureId: textureId,
-                        filterQuality: FilterQuality.low,
-                      ),
-                    ),
-                  ),
+  Widget fullscreenTrend() => SafeArea(
+    // Use the real window's insets (including taskbars and cutouts).
+    minimum: const EdgeInsets.symmetric(horizontal: 8),
+    child: Column(
+      children: [
+        SizedBox(
+          height: 48,
+          child: Row(
+            children: [
+              const SizedBox(width: LabStyle.gap),
+              Expanded(
+                child: Text(
+                  'PM2.5 浓度趋势 · µg/m³',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.titleLarge,
                 ),
               ),
-          ],
-        ),
-        body: fullscreenTrendContent(),
-      ),
-    ),
-  );
-
-  Widget fullscreenTrendContent() => SafeArea(
-    top: false,
-    child: Padding(
-      padding: const EdgeInsets.all(LabStyle.gap),
-      child: Card(
-        margin: EdgeInsets.zero,
-        child: Padding(
-          padding: const EdgeInsets.all(LabStyle.gap),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (demo) ...[
-                const Align(
-                  alignment: Alignment.centerLeft,
-                  child: LabBadge(
-                    '离线演示 · 合成读数',
-                    color: LabStyle.amber,
-                    background: LabStyle.amberWash,
-                    icon: Icons.science_outlined,
-                  ),
-                ),
-                const SizedBox(height: 10),
-              ],
-              Expanded(child: trendPlot(fullscreen: true)),
+              IconButton(
+                tooltip: '退出全屏',
+                icon: const Icon(Icons.close_rounded),
+                onPressed: () => showTrendFullscreen(false),
+              ),
             ],
           ),
         ),
-      ),
+        Expanded(
+          child: Padding(
+            padding: const EdgeInsets.all(LabStyle.gap),
+            child: LayoutBuilder(
+              builder: (context, box) {
+                final chart = Card(
+                  margin: EdgeInsets.zero,
+                  child: Padding(
+                    padding: const EdgeInsets.all(LabStyle.gap),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        if (demo)
+                          const Align(
+                            alignment: Alignment.centerLeft,
+                            child: LabBadge(
+                              '离线演示 · 合成读数',
+                              color: LabStyle.amber,
+                              background: LabStyle.amberWash,
+                              icon: Icons.science_outlined,
+                            ),
+                          ),
+                        Expanded(child: trendPlot(fullscreen: true)),
+                      ],
+                    ),
+                  ),
+                );
+                if (status != 1 || demo) return chart;
+                final landscape =
+                    MediaQuery.orientationOf(context) == Orientation.landscape;
+                return Flex(
+                  direction: landscape ? Axis.horizontal : Axis.vertical,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(child: chart),
+                    const SizedBox(width: LabStyle.gap, height: LabStyle.gap),
+                    Expanded(child: liveCameraCard(fullscreen: true)),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      ],
     ),
   );
 
@@ -1691,7 +1736,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
               ),
               IconButton(
                 tooltip: '全屏查看趋势',
-                onPressed: () => setState(() => trendFullscreen = true),
+                onPressed: () => showTrendFullscreen(true),
                 icon: const Icon(Icons.fullscreen_rounded),
               ),
             ],
@@ -2081,7 +2126,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
     onPopInvokedWithResult: (done, _) {
       if (done) return;
       if (trendFullscreen) {
-        setState(() => trendFullscreen = false);
+        showTrendFullscreen(false);
       } else {
         unawaited(exit());
       }
