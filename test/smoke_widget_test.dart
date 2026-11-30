@@ -62,6 +62,45 @@ void main() {
     });
   }
 
+  testWidgets(
+    'portrait trend fullscreen rotates only the chart route content',
+    (tester) async {
+      final store = FixtureStore();
+      addTearDown(store.close);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(420, 810);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: BatchPage(store, {
+            'id': 'FULL',
+            'project': '回放方向',
+            'status': 2,
+            'rois': '[]',
+            'config': '{}',
+          }),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('全屏查看趋势'));
+      await tester.pumpAndSettle();
+      final close = find.byTooltip('退出全屏');
+      final rotator = find.ancestor(
+        of: close,
+        matching: find.byType(RotatedBox),
+      );
+      expect(tester.widget<RotatedBox>(rotator).quarterTurns, 1);
+      expect(tester.view.physicalSize, const Size(420, 810));
+      await tester.tap(close);
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('全屏查看趋势'), findsOneWidget);
+      expect(find.textContaining('回放方向'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
   testWidgets('creation dialog has only one field and opens the ROI editor', (
     tester,
   ) async {

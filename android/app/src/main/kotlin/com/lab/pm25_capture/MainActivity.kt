@@ -32,6 +32,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import android.util.Rational
 import android.content.res.Configuration
 import android.view.Surface
+import android.view.OrientationEventListener
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -82,6 +83,38 @@ class MainActivity : FlutterActivity() {
     }
     private fun storageReady() = runCatching { StatFs(filesDir.absolutePath).availableBytes >= 100L * 1024 * 1024 }.getOrDefault(false)
     private fun freshFrame() = frameMs > 0 && SystemClock.elapsedRealtime() - frameMs < 1500
+
+    // The Camera2 callback can run independently from the ImageAnalysis executor.
+    private val frameExposure = java.util.LinkedHashMap<Long, Map<String, Any?>>()
+    private var lastSampleSensorNs = Long.MIN_VALUE
+    @Volatile private var zoomBarrierNs = 0L
+    @Volatile private var zoomInFlight = false
+    private var pose: Int? = null
+    private val orientationListener by lazy {
+        object : OrientationEventListener(this) {
+            override fun onOrientationChanged(degrees: Int) {
+                if (degrees == ORIENTATION_UNKNOWN) return
+                val quadrant = ((degrees + 45) / 90) % 4
+                val distance = (degrees - quadrant * 90 + 360) % 360
+                if (pose != null && distance in 31..329) return
+                pose = when (quadrant) {
+                    1 -> Surface.ROTATION_270
+                    2 -> Surface.ROTATION_180
+                    3 -> Surface.ROTATION_90
+                    else -> Surface.ROTATION_0
+                }
+            }
+        }
+    }
+    override fun onResume() {
+        super.onResume()
+        pose = null
+        if (orientationListener.canDetectOrientation()) orientationListener.enable()
+    }
+    override fun onPause() {
+        orientationListener.disable()
+        super.onPause()
+    }
 
     @Volatile private var frameMs = 0L
     @Volatile private var previewFps = 0.0
@@ -146,24 +179,27 @@ class MainActivity : FlutterActivity() {
                     val key = call.argument<String>("id")
                     val lens = lenses.firstOrNull { it.key == key && key !in unavailableLenses }
                     when {
-                        pending != null || tuning || adjustingCamera || captureFrozen -> result.error("busy", "采集或调整期间不能切换镜头", null)
+                        pending != null || tuning || adjustingCamera || zoomInFlight || captureFrozen || locked -> result.error("busy", "采集或调整期间不能切换镜头", null)
                         lens == null || boundCamera == null -> result.error("lens_unavailable", "该光学镜头不可用", null)
                         activeLens?.key == key -> result.success(report())
                         else -> {
                             val previous = activeLens
+                            Log.i("PM25Camera", "${android.os.Build.MODEL}: ${previous?.key} -> ${lens.key}, before: $detail")
                             closeCamera()
                             pending = result
                             openCamera(flutterEngine.renderer, lens, previous)
                         }
                     }
                 }
+                "zoom" -> zoomCamera(call.arguments as? Map<*, *>, result)
                 "focusAt" -> adjustCamera(call.arguments as? Map<*, *>, false, result)
                 "exposure" -> adjustCamera(call.arguments as? Map<*, *>, true, result)
                 "tune" -> tune(call.arguments as? Map<*, *>, result)
+                "qualitySample" -> qualitySample(call.arguments as? Map<*, *>, result)
                 "probe" -> {
                     val roi = call.arguments as? Map<*,*>
                     val frame = latest
-                    if (!modelAvailable || roi == null || frame == null || System.currentTimeMillis()-frame.timestamp > 1500)
+                    if (!modelAvailable || roi == null || frame == null || !recentForOcr(frame))
                         result.error("probe_unavailable", modelProblem ?: "没有可供识别的新鲜帧或模型", null)
                     else if (probeRunning) result.error("busy", "识别测试运行中", null)
                     else {
@@ -195,7 +231,9 @@ class MainActivity : FlutterActivity() {
         val swap = turns % 2 != 0
         val exchange = frame != null && ((frame.rotation / 90 + turns) % 2 != 0)
         val exposure = boundCamera?.cameraInfo?.exposureState
-        return mapOf("textureId" to if (frame != null) texture?.id() else null,
+        val zoom = cameraInfo?.zoomState?.value
+        return mapOf("zoomRatio" to zoom?.zoomRatio, "minZoom" to zoom?.minZoomRatio, "maxZoom" to zoom?.maxZoomRatio,
+            "textureId" to if (frame != null) texture?.id() else null,
             "width" to if (swap) canonicalHeight else canonicalWidth, "height" to if (swap) canonicalWidth else canonicalHeight,
             "turns" to turns, "bufferTurns" to 0, "viewportVersion" to 2,
             "analysisOutputWidth" to frame?.let { if (exchange) it.sourceHeight else it.sourceWidth },
@@ -218,7 +256,7 @@ class MainActivity : FlutterActivity() {
             "cameraId" to activeLens?.key,
             "fingerprint" to android.os.Build.FINGERPRINT, "analysisWidth" to latest?.uprightWidth, "analysisHeight" to latest?.uprightHeight,
             "platform" to "Android CameraX", "device" to android.os.Build.MODEL,
-            "framesReady" to freshFrame(),
+            "framesReady" to (freshFrame() && frame?.let(::recentForOcr) == true && !zoomInFlight),
             "storageReady" to storage, "validated" to capacities.isNotEmpty(), "ready" to locked, "profiles" to capacities,
             "periods" to capacities.keys.map { it.substringBefore(':').toInt() }.distinct(), "tuneSupported" to (boundCamera != null), "probeSupported" to modelAvailable, "message" to detail)
     }
@@ -245,7 +283,10 @@ class MainActivity : FlutterActivity() {
                 val default = CameraSelector.DEFAULT_BACK_CAMERA
                 require(cameras.hasCamera(default)) { "未找到后置相机" }
                 val defaultId = Camera2CameraInfo.from(cameras.getCameraInfo(default)).cameraId
-                if (lens == null) lenses = rearLenses(this, cameras, defaultId)
+                if (lens == null) {
+                    unavailableLenses.clear()
+                    lenses = rearLenses(this, cameras, defaultId)
+                }
                 val target = lens ?: requireNotNull(lenses.firstOrNull { it.key == defaultId })
                 val selector = if (lens == null) default else target.selector()
                 activeLens = target
@@ -272,6 +313,9 @@ class MainActivity : FlutterActivity() {
                 val fixed30 = android.util.Range(30, 30)
                 val streamCharacteristics = if (target.physical == null) null else
                     (getSystemService(CAMERA_SERVICE) as android.hardware.camera2.CameraManager).getCameraCharacteristics(target.physical)
+                val realtimeSensor = (streamCharacteristics?.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)
+                    ?: controls.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)) ==
+                    CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
                 val modes = streamCharacteristics?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
                     ?: controls.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
                 fixed30Requested = modes?.contains(fixed30) == true
@@ -288,6 +332,16 @@ class MainActivity : FlutterActivity() {
                         val metadata = if (target.physical != null && android.os.Build.VERSION.SDK_INT >= 28) {
                             (result.physicalCameraResults[target.physical] ?: return).also { physicalConfirmed.set(true) }
                         } else result
+                        metadata.get(CaptureResult.SENSOR_TIMESTAMP)?.let { time ->
+                            synchronized(frameExposure) {
+                                if (generation != token) return
+                                frameExposure[time] = mapOf(
+                                    "exposureNs" to metadata.get(CaptureResult.SENSOR_EXPOSURE_TIME),
+                                    "iso" to metadata.get(CaptureResult.SENSOR_SENSITIVITY),
+                                    "antiBanding" to metadata.get(CaptureResult.CONTROL_AE_ANTIBANDING_MODE))
+                                if (frameExposure.size > 45) frameExposure.remove(frameExposure.keys.first())
+                            }
+                        }
                         fixed30Reported = request.get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE) == fixed30
                         antiBanding = metadata.get(CaptureResult.CONTROL_AE_ANTIBANDING_MODE)
                         af = metadata.get(CaptureResult.CONTROL_AF_STATE)
@@ -302,12 +356,14 @@ class MainActivity : FlutterActivity() {
                 var firstFrame = true
                 analysis.setAnalyzer(analysisWorker) { proxy ->
                     try {
-                        val now = SystemClock.elapsedRealtime()
+                        val received = SystemClock.elapsedRealtimeNanos()
                         if (generation == token && !previewFailed && physicalConfirmed.get()) {
-                            val frame = LumaFrame.from(proxy, System.currentTimeMillis())
+                            val frame = LumaFrame.from(proxy, System.currentTimeMillis(), received, realtimeSensor)
                             renderer.draw(frame)
                             if (generation == token) {
-                                latest = frame
+                                val barrier = zoomBarrierNs
+                                if (!zoomInFlight && frame.receivedNs > barrier &&
+                                    (!realtimeSensor || frame.sensorTimeNs > barrier)) latest = frame
                                 val done = SystemClock.elapsedRealtime()
                                 frameMs = done
                                 if (fpsStart == 0L) fpsStart = done
@@ -321,8 +377,12 @@ class MainActivity : FlutterActivity() {
                                 }
                                 if (firstFrame) {
                                     firstFrame = false
-                                    if (rollback != null) main.execute {
-                                        if (generation == token) finishOpen()
+                                    if (rollback != null || warning != null) main.execute {
+                                        if (generation == token) {
+                                            if (warning != null) detail = "$warning；已恢复原镜头"
+                                            Log.i("PM25Camera", "${android.os.Build.MODEL}: ${target.key} frame confirmed; $detail")
+                                            finishOpen()
+                                        }
                                     }
                                 }
                             }
@@ -340,30 +400,41 @@ class MainActivity : FlutterActivity() {
                 boundCamera = camera
                 camera.cameraInfo.cameraState.observe(this) { state ->
                     if (generation == token && state.error != null) detail = "CameraX 相机错误：${state.error?.code}"
-                    else if (generation == token && state.type == CameraState.Type.OPEN) detail = "后置相机已连接"
+                    else if (generation == token && state.type == CameraState.Type.OPEN && warning == null) detail = "后置相机已连接"
                 }
                 detail = warning ?: "后置相机已连接"
-                if (rollback == null) finishOpen()
+                if (rollback == null && warning == null) finishOpen()
                 else handler.postDelayed({
-                    if (generation == token && pending != null) {
+                    if (generation == token && pending != null && rollback == null) {
+                        detail = "$warning；恢复失败：未收到可确认的画面，请重连相机"
+                        Log.w("PM25Camera", "${android.os.Build.MODEL}: ${target.key}: $detail")
+                        closeCamera(resetDetail = false)
+                    } else if (generation == token && pending != null && rollback != null) {
+                        val cause = detail.takeUnless { it == "后置相机已连接" } ?: "未收到可确认的画面"
+                        Log.w("PM25Camera", "${android.os.Build.MODEL}: ${target.key}: $cause; restoring ${rollback.key}")
                         unavailableLenses.add(target.key)
                         val reply = pending
                         pending = null
                         closeCamera()
                         pending = reply
-                        openCamera(registry, rollback, warning = "新镜头没有可确认的画面，已返回原镜头")
+                        openCamera(registry, rollback, warning = "新镜头不可用：$cause")
                     }
                 }, 4500)
             } catch (e: Exception) {
                 detail = "相机启动失败：${e.message}"
                 if (rollback != null && lens != null) {
+                    Log.w("PM25Camera", "${android.os.Build.MODEL}: ${lens.key} failed, restoring ${rollback.key}", e)
                     unavailableLenses.add(lens.key)
                     val reply = pending
                     pending = null
                     closeCamera()
                     pending = reply
-                    openCamera(registry, rollback, warning = "无法使用新镜头，已返回原镜头")
-                } else closeCamera(resetDetail = false)
+                    openCamera(registry, rollback, warning = "新镜头启动失败：${e.message}")
+                } else {
+                    if (warning != null) detail = "$warning；恢复原镜头失败：${e.message}，请重连相机"
+                    Log.w("PM25Camera", "${android.os.Build.MODEL}: $detail", e)
+                    closeCamera(resetDetail = false)
+                }
             }
         },main)
     }
@@ -426,7 +497,7 @@ class MainActivity : FlutterActivity() {
         val camera = boundCamera
         if (camera == null || roi == null) { result.error("not_ready", "相机未就绪", null); return }
         try {
-            if (tuning || adjustingCamera || captureFrozen) { result.error("busy", "相机正在调整或采集中", null); return }
+            if (tuning || adjustingCamera || zoomInFlight || captureFrozen) { result.error("busy", "相机正在调整或采集中", null); return }
             tuned = false
             val info = Camera2CameraInfo.from(camera.cameraInfo)
             if (info.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) != true) {
@@ -494,8 +565,95 @@ class MainActivity : FlutterActivity() {
 
     private fun currentDisplayTurns(): Int {
         val cameraInfo = boundCamera?.cameraInfo ?: return 0
-        return Math.floorMod(cameraInfo.getSensorRotationDegrees(displayRotation()) -
+        return Math.floorMod(cameraInfo.getSensorRotationDegrees(pose ?: displayRotation()) -
             cameraInfo.getSensorRotationDegrees(Surface.ROTATION_0), 360) / 90
+    }
+
+    private fun recentForOcr(frame: LumaFrame): Boolean {
+        val now = SystemClock.elapsedRealtimeNanos()
+        return now - frame.receivedNs in 0L..500_000_000L &&
+            (!frame.realtimeSensor || now - frame.sensorTimeNs in 0L..500_000_000L)
+    }
+
+    private fun diagnostics(frame: LumaFrame, turns: Int, sampledAt: Long): Map<String, Any?> {
+        val exposure = synchronized(frameExposure) { frameExposure[frame.sensorTimeNs] } ?: emptyMap()
+        return exposure + mapOf(
+            "frameArrivalAgeMs" to (sampledAt - frame.receivedNs) / 1_000_000,
+            "sensorAgeMs" to if (frame.realtimeSensor) (sampledAt - frame.sensorTimeNs) / 1_000_000 else null,
+            "sensorTimestampNs" to frame.sensorTimeNs.toString(),
+            "displayTurns" to turns, "canonicalWidth" to frame.uprightWidth, "canonicalHeight" to frame.uprightHeight)
+    }
+
+    private fun qualitySample(roi: Map<*, *>?, result: MethodChannel.Result) {
+        val frame = latest
+        val rec = model
+        if (roi == null || frame == null || rec == null || !recentForOcr(frame) || zoomInFlight ||
+            probeRunning || captureFrozen || tuning || adjustingCamera) {
+            result.error("quality_sample_unavailable", "请等待当前操作结束并确认相机、ROI 和模型已就绪", null); return
+        }
+        val token = generation
+        val turns = currentDisplayTurns()
+        val info = diagnostics(frame, turns, SystemClock.elapsedRealtimeNanos()) + mapOf(
+            "deviceModel" to android.os.Build.MODEL, "lensId" to activeLens?.key,
+            "zoomRatio" to boundCamera?.cameraInfo?.zoomState?.value?.zoomRatio, "locked" to locked)
+        probeRunning = true
+        worker.execute {
+            val sample = runCatching {
+                val reading = rec.recognize(frame, roi, turns)
+                val png = frame.diagnosticCrop(roi, turns)
+                reading + mapOf("image" to png, "frame" to info, "timestampMs" to frame.timestamp,
+                    "modelSha256" to rec.sha256, "runtimeVersion" to "1.22.0")
+            }
+            runOnUiThread {
+                probeRunning = false
+                if (token != generation) result.error("camera_lost", "采集样本时相机会话已结束", null)
+                else sample.onSuccess { result.success(it) }.onFailure { result.error("quality_sample_failed", it.message, null) }
+            }
+        }
+    }
+
+    private fun zoomCamera(args: Map<*, *>?, result: MethodChannel.Result) {
+        val camera = boundCamera
+        val state = camera?.cameraInfo?.zoomState?.value
+        val requested = (args?.get("ratio") as? Number)?.toFloat()
+        if (camera == null || state == null || requested == null || !requested.isFinite() ||
+            args?.get("sessionId") != generation || state.maxZoomRatio <= state.minZoomRatio) {
+            result.error("zoom_unavailable", "当前相机不支持变焦或会话已失效", null); return
+        }
+        if (captureFrozen || locked || tuning || adjustingCamera || zoomInFlight) {
+            result.error("zoom_busy", "调优或采集锁定期间不可变焦", null); return
+        }
+        val target = requested.coerceIn(state.minZoomRatio, state.maxZoomRatio)
+        if (kotlin.math.abs(target - state.zoomRatio) < .005f) { result.success(report()); return }
+        val token = generation
+        val executor = ContextCompat.getMainExecutor(this)
+        zoomInFlight = true
+        latest = null
+        val future = camera.cameraControl.setZoomRatio(target)
+        fun finish() {
+            zoomBarrierNs = SystemClock.elapsedRealtimeNanos()
+            zoomInFlight = false
+        }
+        future.addListener({
+            if (generation != token) result.error("camera_lost", "变焦时相机会话已关闭", null)
+            else runCatching { future.get() }.onSuccess {
+                finish()
+                result.success(report())
+            }.onFailure { error ->
+                Log.w("PM25Camera", "${android.os.Build.MODEL}: ${activeLens?.key} ${state.zoomRatio}x -> ${target}x", error)
+                val restore = camera.cameraControl.setZoomRatio(state.zoomRatio)
+                restore.addListener({
+                    if (generation != token) result.error("camera_lost", "恢复时相机会话已关闭", null)
+                    else {
+                        val restored = runCatching { restore.get() }.isSuccess
+                        finish()
+                        Log.i("PM25Camera", "${android.os.Build.MODEL}: ${activeLens?.key} zoom recovery=$restored")
+                        if (!restored) closeCamera()
+                        result.error("zoom_failed", "变焦失败：${error.cause?.message ?: error.message}；${if (restored) "已恢复原倍率" else "恢复失败，请重连相机"}", null)
+                    }
+                }, executor)
+            }
+        }, executor)
     }
 
     private fun sample(args: Map<*, *>?, result: MethodChannel.Result) {
@@ -515,6 +673,11 @@ class MainActivity : FlutterActivity() {
             result.error("invalid_sample", "ROI 或采样预算无效", null); return
         }
         if (probeRunning) { result.error("busy", "REC 正在运行", null); return }
+        if (zoomInFlight || !recentForOcr(frame) || frame.sensorTimeNs <= lastSampleSensorNs) {
+            result.error("stale_frame", "拒绝旧帧或重复帧", null); return
+        }
+        lastSampleSensorNs = frame.sensorTimeNs
+        val sampledAtNs = SystemClock.elapsedRealtimeNanos()
         val snapshot = args["saveSnapshot"] == true
         val low = (args["low"] as? Number)?.toDouble() ?: .60
         probeRunning = true
@@ -525,7 +688,10 @@ class MainActivity : FlutterActivity() {
             for (roi in rois) {
                 if (generation != token || SystemClock.elapsedRealtime() >= deadline) break
                 val region = requireNotNull(roi)
-                val reading = rec.recognize(frame, region, turns)
+                val reading = rec.recognize(frame, region, turns).let { row ->
+                    val imageDiagnostics = row["diagnostics"] as? Map<*, *> ?: emptyMap<Any, Any>()
+                    row + ("diagnostics" to (imageDiagnostics + diagnostics(frame, turns, sampledAtNs)))
+                }
                 val value = (reading["text"] as String).toDoubleOrNull()
                 val failed = reading["error"] != null || value == null || !value.isFinite() || (reading["confidence"] as Number).toDouble() < low
                 readings.add(if (snapshot && failed) reading + (frame.snapshot(region, turns)?.let { mapOf("snapshot" to it) } ?: emptyMap()) else reading)
@@ -534,6 +700,7 @@ class MainActivity : FlutterActivity() {
                 probeRunning = false
                 when {
                     generation != token || !freshFrame() -> result.error("camera_lost", "相机会话已失效", null)
+                    turns != currentDisplayTurns() -> result.error("orientation_changed", "采样期间方向变化，丢弃本轮", null)
                     !locked -> result.error("lock_lost", "采样期间 AF/AE 锁定失效", null)
                     readings.size != rois.size || SystemClock.elapsedRealtime() >= deadline -> result.error("sample_timeout", "识别超时", null)
                     else -> result.success(mapOf("timestampMs" to frame.timestamp, "readings" to readings))
@@ -549,6 +716,10 @@ class MainActivity : FlutterActivity() {
         tuning = false
         adjustingCamera = false
         captureFrozen = false
+        lastSampleSensorNs = Long.MIN_VALUE
+        synchronized(frameExposure) { frameExposure.clear() }
+        zoomBarrierNs = 0L
+        zoomInFlight = false
         previewFps = 0.0
         fixed30Requested = false
         fixed30Reported = false

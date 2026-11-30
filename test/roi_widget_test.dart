@@ -113,6 +113,52 @@ void main() {
     expect(actual!.dy, closeTo(.8, .001));
   });
 
+  testWidgets('two fingers zoom in adjustment mode without editing ROI', (
+    tester,
+  ) async {
+    final scales = <double>[];
+    var focusTaps = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Center(
+          child: SizedBox.square(
+            dimension: 320,
+            child: RoiCanvas(
+              rois: const [],
+              selected: -1,
+              texture: null,
+              aspect: 1,
+              demo: false,
+              onSelect: (_) {},
+              onChange: (_, _) => fail('A pinch must not edit a ROI'),
+              onFocus: (_) => focusTaps++,
+              onZoom: scales.add,
+            ),
+          ),
+        ),
+      ),
+    );
+    final center = tester.getCenter(find.byType(RoiCanvas));
+    await tester.tapAt(center);
+    expect(focusTaps, 1);
+    final one = await tester.startGesture(
+      center - const Offset(30, 0),
+      pointer: 1,
+    );
+    final two = await tester.startGesture(
+      center + const Offset(30, 0),
+      pointer: 2,
+    );
+    await one.moveBy(const Offset(-30, 0));
+    await two.moveBy(const Offset(50, 0));
+    await one.moveBy(const Offset(-35, 0));
+    await two.up();
+    await one.up();
+    await tester.pump();
+    expect(scales.any((value) => value > 1), isTrue);
+    expect(focusTaps, 1);
+  });
+
   testWidgets('live overlays never substitute a past reading on failure', (
     tester,
   ) async {

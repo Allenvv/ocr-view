@@ -447,7 +447,8 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
   int selected = -1, page = 0, from = 0, to = 1, zoom = 1, back = 0;
   String filter = 'all';
   bool busy = false, table = false, leaving = false, trendFullscreen = false;
-  bool adjusting = false, sendingExposure = false;
+  bool adjusting = false, sendingExposure = false, sendingZoom = false;
+  double? pinchBase, wantedZoom;
   int? wantedExposure;
   final Map<String, List<Roi>> lensDrafts = {};
   bool lensReview = false;
@@ -520,6 +521,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
             polling ||
             busy ||
             sendingExposure ||
+            sendingZoom ||
             status == 2 ||
             source != current) {
           return;
@@ -532,8 +534,10 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
               status != 2 &&
               !busy &&
               !sendingExposure &&
+              !sendingZoom &&
               (next.previewDescription != camera?.previewDescription ||
                   next.data['aeState'] != camera?.data['aeState'] ||
+                  next.data['zoomRatio'] != camera?.data['zoomRatio'] ||
                   next.data['fixed30Reported'] !=
                       camera?.data['fixed30Reported'] ||
                   next.data['adjustSupported'] !=
@@ -903,7 +907,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
               const Padding(
                 padding: EdgeInsets.only(top: 8),
                 child: Text(
-                  '正式采集：请项目维护者安装符合要求的模型，并在目标手机上完成识别、采样档位与 AF/AE 锁定验收。',
+                  '模型随安装包提供。正式采集还需在目标手机上通过识别、采样档位与 AF/AE 锁定验收；模型加载故障见上方提示。',
                 ),
               ),
           ],
@@ -914,6 +918,39 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
       ],
     ),
   );
+
+  Future<void> exportQualitySample(Roi roi) async {
+    final input = source;
+    if (input is! NativeSource || !Platform.isAndroid) return;
+    final sample = await input.qualitySample(roi);
+    if (!mounted || source != input) return;
+    final image = sample.remove('image') as Uint8List;
+    final text = sample['text']?.toString() ?? '';
+    final truth = await showDialog<List<String>>(
+      context: context,
+      builder: (context) => _QualityTruthDialog(image: image),
+    );
+    if (!mounted || truth == null) return;
+    final name = 'PM25-sample-${sample['timestampMs']}.json';
+    final payload = <String, Object?>{
+      'format': 'pm25-quality-sample-v1',
+      'truth': truth[0],
+      'conditions': truth[1],
+      'roi': roi.toJson(),
+      'ocr': sample,
+      'lowThreshold': config.low,
+      'highThreshold': config.high,
+      'imagePngBase64': base64Encode(image),
+    };
+    final path = await FilePicker.platform.saveFile(
+      dialogTitle: '保存真机诊断样本',
+      fileName: name,
+      bytes: Uint8List.fromList(utf8.encode(jsonEncode(payload))),
+    );
+    if (path == null) return;
+    await store.log('camera', '保存真机样本 $name（${roi.device}，模型原文 "$text"）', id);
+    if (mounted) notice(context, '已保存真机样本');
+  }
 
   Future<void> showRois() async {
     final i = await showModalBottomSheet<int>(
@@ -947,6 +984,15 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
                     trailing: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
+                        if (Platform.isAndroid &&
+                            !demo &&
+                            camera?.probeSupported == true)
+                          IconButton(
+                            tooltip: '导出识别诊断样本',
+                            icon: const Icon(Icons.fact_check_outlined),
+                            onPressed: () =>
+                                Navigator.pop(c, rois.length * 2 + i),
+                          ),
                         IconButton(
                           tooltip: '编辑设备编号',
                           icon: const Icon(Icons.edit_outlined),
@@ -968,6 +1014,10 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
       ),
     );
     if (i == null || !mounted) return;
+    if (i >= rois.length * 2) {
+      await run(() => exportQualitySample(rois[i - rois.length * 2]));
+      return;
+    }
     if (i < 0) {
       final n = -i - 1;
       await run(() async {
@@ -1043,7 +1093,13 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
 
   Future<void> focusPreview(Offset point) async {
     final input = source;
-    if (input is! NativeSource || !adjusting || busy || sendingExposure) return;
+    if (input is! NativeSource ||
+        !adjusting ||
+        busy ||
+        sendingExposure ||
+        sendingZoom) {
+      return;
+    }
     await run(() async {
       focusPoint = point;
       focusSuccess = null;
@@ -1059,7 +1115,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
 
   Future<void> changeExposure(int index) async {
     final input = source;
-    if (input is! NativeSource || !adjusting || busy) return;
+    if (input is! NativeSource || !adjusting || busy || sendingZoom) return;
     setState(() => wantedExposure = index);
     if (sendingExposure) return;
     setState(() => sendingExposure = true);
@@ -1085,6 +1141,60 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
     }
   }
 
+  double? get cameraZoom => (camera?.data['zoomRatio'] as num?)?.toDouble();
+  bool get canZoom {
+    final min = camera?.data['minZoom'] as num?;
+    final max = camera?.data['maxZoom'] as num?;
+    return min != null && max != null && max > min;
+  }
+
+  Future<void> zoomPreview(double scale) async {
+    final input = source;
+    final base = pinchBase;
+    if (!mounted ||
+        input is! NativeSource ||
+        !adjusting ||
+        busy ||
+        sendingExposure ||
+        base == null ||
+        !canZoom) {
+      return;
+    }
+    final min = camera!.data['minZoom'] as num;
+    final max = camera!.data['maxZoom'] as num;
+    wantedZoom = (base * scale).clamp(min, max).toDouble();
+    if (sendingZoom) return;
+    setState(() => sendingZoom = true);
+    var applied = cameraZoom ?? base;
+    try {
+      while (mounted && source == input && wantedZoom != null) {
+        final target = wantedZoom!;
+        wantedZoom = null;
+        if ((target - applied).abs() < .015) continue;
+        final report = await input.zoom(target);
+        applied = (report.data['zoomRatio'] as num?)?.toDouble() ?? target;
+        if (!mounted || source != input) break;
+        // Keep the texture attached while CameraX supplies the first post-zoom frame.
+        setState(() {
+          if (report.texture != null) camera = report;
+          lensReview = rois.isNotEmpty;
+          focusPoint = null;
+          focusSuccess = null;
+        });
+      }
+    } catch (e) {
+      await store.log('camera', '相机变焦失败：$e', id);
+      if (mounted && source == input) notice(context, '变焦没有完成：$e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          wantedZoom = null;
+          sendingZoom = false;
+        });
+      }
+    }
+  }
+
   Future<void> selectLens(String key) async {
     final input = source;
     final previous = camera?.data['lensId'];
@@ -1092,6 +1202,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
         !adjusting ||
         busy ||
         sendingExposure ||
+        sendingZoom ||
         key == previous) {
       return;
     }
@@ -1110,6 +1221,12 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
           lensReview = rois.isNotEmpty;
         }
       });
+      await store.log(
+        'camera',
+        '镜头 $previous → $key；实际 $actual：${current.description}',
+        id,
+      );
+      if (!mounted) return;
       if (actual != key) {
         notice(context, current.description);
       } else {
@@ -1143,7 +1260,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
             ),
           ),
       ],
-      onChanged: busy || sendingExposure
+      onChanged: busy || sendingExposure || sendingZoom
           ? null
           : (key) {
               if (key != null) unawaited(selectLens(key));
@@ -1214,7 +1331,9 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
           : !hardwareValidation && camera?.data['validated'] != true
           ? '真实采集未就绪 · 缺少验收'
           : '真实采集未就绪 · 查看原因';
-      final hint = adjusting ? '点按对焦 · 侧边滑杆调曝光' : '拖画新框 · 框内移动 · 拖四角调整';
+      final hint = adjusting
+          ? (canZoom ? '双指变焦 · 点按对焦 · 侧边调曝光' : '点按对焦 · 侧边调曝光 · 当前镜头不支持变焦')
+          : '只框目标数字和小数点；有条纹或反光时微调拍摄角度';
       Widget panel(Widget child) => Material(
         color: const Color(0xeefafcfc),
         borderRadius: BorderRadius.circular(16),
@@ -1239,7 +1358,9 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
               tooltip: '重连相机',
               color: LabStyle.ink,
               icon: const Icon(Icons.refresh),
-              onPressed: busy ? null : () => run(() => useCamera()),
+              onPressed: busy || sendingZoom
+                  ? null
+                  : () => run(() => useCamera()),
             ),
           IconButton(
             tooltip: '加载模板',
@@ -1301,6 +1422,10 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
               onFocus: adjusting
                   ? (point) => unawaited(focusPreview(point))
                   : null,
+              onZoomStart: () => pinchBase = cameraZoom,
+              onZoom: adjusting && !busy && canZoom
+                  ? (scale) => unawaited(zoomPreview(scale))
+                  : null,
               focusPoint: adjusting ? focusPoint : null,
               focusSuccess: focusSuccess,
               onChange: busy || adjusting || (!demo && camera?.texture == null)
@@ -1332,6 +1457,11 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           lensSelector(),
+                          if (cameraZoom case final ratio?)
+                            Text(
+                              '倍率 ${ratio.toStringAsFixed(2)}×',
+                              style: const TextStyle(fontSize: 11),
+                            ),
                           const SizedBox(height: 6),
                           exposureSlider(),
                         ],
@@ -1390,7 +1520,8 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
                               if (camera?.data['adjustSupported'] == true ||
                                   adjusting)
                                 TextButton.icon(
-                                  onPressed: busy || sendingExposure
+                                  onPressed:
+                                      busy || sendingExposure || sendingZoom
                                       ? null
                                       : () => setState(() {
                                           adjusting = !adjusting;
@@ -1451,7 +1582,43 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
     ),
   );
 
-  Widget fullscreenTrend() => SafeArea(
+  Widget fullscreenTrend() => LayoutBuilder(
+    builder: (context, bounds) => RotatedBox(
+      quarterTurns: bounds.maxHeight > bounds.maxWidth ? 1 : 0,
+      child: Scaffold(
+        appBar: AppBar(
+          leading: IconButton(
+            tooltip: '退出全屏',
+            icon: const Icon(Icons.close_rounded),
+            onPressed: () => setState(() => trendFullscreen = false),
+          ),
+          title: const Text('PM2.5 浓度趋势 · µg/m³'),
+          actions: [
+            if (camera?.texture case final int textureId when status == 1)
+              // Keep consuming camera buffers without changing the session or device pose.
+              SizedBox(
+                width: 42,
+                child: Center(
+                  child: SizedBox.square(
+                    dimension: 24,
+                    child: RotatedBox(
+                      quarterTurns: camera!.turns + camera!.bufferTurns,
+                      child: Texture(
+                        textureId: textureId,
+                        filterQuality: FilterQuality.low,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+        body: fullscreenTrendContent(),
+      ),
+    ),
+  );
+
+  Widget fullscreenTrendContent() => SafeArea(
     top: false,
     child: Padding(
       padding: const EdgeInsets.all(LabStyle.gap),
@@ -1505,6 +1672,87 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
           controller.isOpen ? controller.close() : controller.open(),
       icon: const Icon(Icons.more_horiz_rounded),
       tooltip: '更多',
+    ),
+  );
+
+  Widget trendCard() => Card(
+    child: Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '浓度趋势',
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+              ),
+              IconButton(
+                tooltip: '全屏查看趋势',
+                onPressed: () => setState(() => trendFullscreen = true),
+                icon: const Icon(Icons.fullscreen_rounded),
+              ),
+            ],
+          ),
+          const SizedBox(height: 3),
+          Text(
+            'PM2.5 浓度 · µg/m³',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          const SizedBox(height: 12),
+          if (status == 2)
+            Wrap(
+              spacing: 8,
+              children: [
+                IconButton(
+                  tooltip: '较早',
+                  onPressed: busy || zoom == 1
+                      ? null
+                      : () => run(() async {
+                          back++;
+                          await reload();
+                        }),
+                  icon: const Icon(Icons.arrow_back),
+                ),
+                IconButton(
+                  tooltip: '较晚',
+                  onPressed: busy || back == 0
+                      ? null
+                      : () => run(() async {
+                          back--;
+                          await reload();
+                        }),
+                  icon: const Icon(Icons.arrow_forward),
+                ),
+                IconButton(
+                  tooltip: '放大',
+                  onPressed: busy || zoom >= 32
+                      ? null
+                      : () => run(() async {
+                          zoom *= 2;
+                          back *= 2;
+                          await reload();
+                        }),
+                  icon: const Icon(Icons.zoom_in),
+                ),
+                IconButton(
+                  tooltip: '缩小',
+                  onPressed: busy || zoom <= 1
+                      ? null
+                      : () => run(() async {
+                          zoom ~/= 2;
+                          back ~/= 2;
+                          await reload();
+                        }),
+                  icon: const Icon(Icons.zoom_out),
+                ),
+              ],
+            ),
+          trendPlot(),
+        ],
+      ),
     ),
   );
 
@@ -1591,88 +1839,22 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
         ),
         const SizedBox(height: 16),
         if (status == 2) ...[viewSelector, const SizedBox(height: 12)],
-        if (status == 1 || !table)
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          '浓度趋势',
-                          style: Theme.of(context).textTheme.titleLarge,
-                        ),
-                      ),
-                      IconButton(
-                        tooltip: '全屏查看趋势',
-                        onPressed: () => setState(() => trendFullscreen = true),
-                        icon: const Icon(Icons.fullscreen_rounded),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    'PM2.5 浓度 · µg/m³',
-                    style: Theme.of(context).textTheme.bodySmall,
-                  ),
-                  const SizedBox(height: 12),
-                  if (status == 2)
-                    Wrap(
-                      spacing: 8,
-                      children: [
-                        IconButton(
-                          tooltip: '较早',
-                          onPressed: busy || zoom == 1
-                              ? null
-                              : () => run(() async {
-                                  back++;
-                                  await reload();
-                                }),
-                          icon: const Icon(Icons.arrow_back),
-                        ),
-                        IconButton(
-                          tooltip: '较晚',
-                          onPressed: busy || back == 0
-                              ? null
-                              : () => run(() async {
-                                  back--;
-                                  await reload();
-                                }),
-                          icon: const Icon(Icons.arrow_forward),
-                        ),
-                        IconButton(
-                          tooltip: '放大',
-                          onPressed: busy || zoom >= 32
-                              ? null
-                              : () => run(() async {
-                                  zoom *= 2;
-                                  back *= 2;
-                                  await reload();
-                                }),
-                          icon: const Icon(Icons.zoom_in),
-                        ),
-                        IconButton(
-                          tooltip: '缩小',
-                          onPressed: busy || zoom <= 1
-                              ? null
-                              : () => run(() async {
-                                  zoom ~/= 2;
-                                  back ~/= 2;
-                                  await reload();
-                                }),
-                          icon: const Icon(Icons.zoom_out),
-                        ),
-                      ],
-                    ),
-                  trendPlot(),
-                ],
-              ),
-            ),
-          ),
-        if (status == 1 && !demo && loop != null) liveCameraCard(),
+        if (status == 1 &&
+            !demo &&
+            loop != null &&
+            MediaQuery.orientationOf(context) == Orientation.landscape)
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(child: trendCard()),
+              const SizedBox(width: LabStyle.gap),
+              Expanded(child: liveCameraCard()),
+            ],
+          )
+        else ...[
+          if (status == 1 || !table) trendCard(),
+          if (status == 1 && !demo && loop != null) liveCameraCard(),
+        ],
         const SizedBox(height: 18),
         LayoutBuilder(
           builder: (context, box) {
@@ -1905,16 +2087,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
       }
     },
     child: Scaffold(
-      appBar: trendFullscreen
-          ? AppBar(
-              leading: IconButton(
-                tooltip: '退出全屏',
-                icon: const Icon(Icons.close_rounded),
-                onPressed: () => setState(() => trendFullscreen = false),
-              ),
-              title: const Text('PM2.5 浓度趋势 · µg/m³'),
-            )
-          : status == 0
+      appBar: trendFullscreen || status == 0
           ? null
           : AppBar(
               leading: BackButton(onPressed: exit),
@@ -1945,6 +2118,51 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
               ),
             ),
     ),
+  );
+}
+
+class _QualityTruthDialog extends StatefulWidget {
+  final Uint8List image;
+  const _QualityTruthDialog({required this.image});
+  @override
+  State<_QualityTruthDialog> createState() => _QualityTruthDialogState();
+}
+
+class _QualityTruthDialogState extends State<_QualityTruthDialog> {
+  String truth = '', conditions = '';
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('实拍 ROI · 核对仪表真值'),
+    content: SingleChildScrollView(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Image.memory(widget.image, height: 110, fit: BoxFit.contain),
+          const Text('请读实物仪表，不要猜测残缺数字；真值须对应这张图的采集时刻，保留前导零。'),
+          TextField(
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            decoration: const InputDecoration(labelText: '仪表真值（如 003）'),
+            onChanged: (value) => setState(() => truth = value.trim()),
+          ),
+          TextField(
+            decoration: const InputDecoration(labelText: '工况备注（仪表型号、条纹、光照等）'),
+            onChanged: (value) => conditions = value.trim(),
+          ),
+        ],
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('取消'),
+      ),
+      FilledButton(
+        onPressed: RegExp(r'^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$').hasMatch(truth)
+            ? () => Navigator.pop(context, [truth, conditions])
+            : null,
+        child: const Text('保存样本'),
+      ),
+    ],
   );
 }
 

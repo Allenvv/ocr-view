@@ -20,14 +20,14 @@ abstract final class LabStyle {
   static const radius = 22.0;
   static const gap = 16.0;
   static const chartSeries = [
-    primary,
-    accentBlue,
-    Color(0xff7856a5),
-    Color(0xffb25d18),
-    red,
-    Color(0xff577927),
-    Color(0xff36708f),
-    Color(0xff98438d),
+    Color(0xffa1aab7),
+    Color(0xff194ac7),
+    Color(0xffa04404),
+    Color(0xff007549),
+    Color(0xffab2354),
+    Color(0xff632ca6),
+    Color(0xff007789),
+    Color(0xff665000),
   ];
   static const number = TextStyle(fontFeatures: [FontFeature.tabularFigures()]);
   static const eyebrow = TextStyle(

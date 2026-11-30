@@ -14,6 +14,8 @@ class RoiCanvas extends StatelessWidget {
   final ValueChanged<int> onSelect;
   final Map<String, String>? liveLabels;
   final ValueChanged<Offset>? onFocus;
+  final VoidCallback? onZoomStart;
+  final ValueChanged<double>? onZoom;
   final Offset? focusPoint;
   final bool? focusSuccess;
   final void Function(int, Roi)? onChange;
@@ -31,6 +33,8 @@ class RoiCanvas extends StatelessWidget {
     this.onChange,
     this.liveLabels,
     this.onFocus,
+    this.onZoomStart,
+    this.onZoom,
     this.focusPoint,
     this.focusSuccess,
   });
@@ -76,6 +80,8 @@ class RoiCanvas extends StatelessWidget {
             demo: demo,
             onSelect: onSelect,
             liveLabels: liveLabels,
+            onZoomStart: onZoomStart,
+            onZoom: onZoom,
             onFocus: onFocus == null
                 ? null
                 : (p) => onFocus!(rotatePoint(p, -turns)),
@@ -107,6 +113,8 @@ class _InteractiveCanvas extends StatefulWidget {
   final void Function(int, Roi)? onChange;
   final Map<String, String>? liveLabels;
   final ValueChanged<Offset>? onFocus;
+  final VoidCallback? onZoomStart;
+  final ValueChanged<double>? onZoom;
   final Offset? focusPoint;
   final bool? focusSuccess;
   final Offset Function(Offset) project;
@@ -126,6 +134,8 @@ class _InteractiveCanvas extends StatefulWidget {
     required this.nextId,
     required this.liveLabels,
     required this.onFocus,
+    required this.onZoomStart,
+    required this.onZoom,
     required this.focusPoint,
     required this.focusSuccess,
   });
@@ -242,19 +252,31 @@ class _InteractiveCanvasState extends State<_InteractiveCanvas> {
               final i = hit(widget.project(d.localPosition));
               if (i >= 0) widget.onSelect(i);
             },
-      onPanStart: widget.onChange == null
+      onScaleStart: widget.onZoom == null
+          ? null
+          : (_) => widget.onZoomStart?.call(),
+      onScaleUpdate: widget.onZoom == null
+          ? null
+          : (details) {
+              if (details.pointerCount >= 2) widget.onZoom?.call(details.scale);
+            },
+      onPanStart: (widget.onChange == null || widget.onZoom != null)
           ? null
           : (d) => begin(widget.project(d.localPosition)),
-      onPanUpdate: widget.onChange == null
+      onPanUpdate: (widget.onChange == null || widget.onZoom != null)
           ? null
           : (d) => move(widget.project(d.localPosition)),
-      onPanEnd: widget.onChange == null ? null : (_) => end(),
-      onPanCancel: () {
-        setState(() {
-          draft = null;
-          start = null;
-        });
-      },
+      onPanEnd: (widget.onChange == null || widget.onZoom != null)
+          ? null
+          : (_) => end(),
+      onPanCancel: widget.onChange == null || widget.onZoom != null
+          ? null
+          : () {
+              setState(() {
+                draft = null;
+                start = null;
+              });
+            },
       child: Stack(
         fit: StackFit.expand,
         children: [

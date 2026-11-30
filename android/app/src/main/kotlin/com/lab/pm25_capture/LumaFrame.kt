@@ -12,7 +12,7 @@ internal fun inverseY(turns: Int,u: Double,v: Double) = when (turns) {1->1-u;2->
 internal class LumaFrame(
     private val yPlane: ByteArray, private val uPlane: ByteArray, private val vPlane: ByteArray,
     val width: Int, val height: Int, val rotation: Int, val timestamp: Long,
-    private val left: Int, private val top: Int, val sourceWidth: Int, val sourceHeight: Int, val sensorTimeNs: Long
+    private val left: Int, private val top: Int, val sourceWidth: Int, val sourceHeight: Int, val sensorTimeNs: Long, val receivedNs: Long, val realtimeSensor: Boolean
 ) {
     val chromaOffsetX = left and 1
     val chromaOffsetY = top and 1
@@ -54,6 +54,27 @@ internal class LumaFrame(
         }
         return (channel(16) shl 16) or (channel(8) shl 8) or channel(0)
     }
+    fun diagnosticCrop(roi: Map<*, *>, turns: Int): ByteArray {
+        val l = (roi["l"] as Number).toDouble(); val r = (roi["r"] as Number).toDouble()
+        val t = (roi["t"] as Number).toDouble(); val b = (roi["b"] as Number).toDouble()
+        require(l in 0.0..<r && t in 0.0..<b && r <= 1 && b <= 1)
+        val rw = (r - l) * uprightWidth; val rh = (b - t) * uprightHeight
+        val w = (if (turns % 2 == 0) rw else rh).roundToInt().coerceAtLeast(1)
+        val h = (if (turns % 2 == 0) rh else rw).roundToInt().coerceAtLeast(1)
+        val pixels = IntArray(w * h) { i ->
+            val px = (i % w + .5) / w; val py = (i / w + .5) / h
+            0xff000000.toInt() or interpolatedColor(
+                l + (r - l) * inverseX(turns, px, py), t + (b - t) * inverseY(turns, px, py))
+        }
+        val image = android.graphics.Bitmap.createBitmap(pixels, w, h, android.graphics.Bitmap.Config.ARGB_8888)
+        return try {
+            java.io.ByteArrayOutputStream().use {
+                check(image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
+                it.toByteArray()
+            }
+        } finally { image.recycle() }
+    }
+
     fun snapshot(roi: Map<*, *>, displayTurns: Int): ByteArray? = runCatching {
         val l = (roi["l"] as Number).toDouble(); val r = (roi["r"] as Number).toDouble()
         val t = (roi["t"] as Number).toDouble(); val b = (roi["b"] as Number).toDouble()
@@ -83,12 +104,12 @@ internal class LumaFrame(
             }
             return out
         }
-        fun from(proxy: ImageProxy,timestamp: Long): LumaFrame {
+        fun from(proxy: ImageProxy,timestamp: Long, receivedNs: Long, realtimeSensor: Boolean): LumaFrame {
             val crop=proxy.cropRect; val w=crop.width(); val h=crop.height(); val l=crop.left; val t=crop.top
             require(w>0 && h>0)
             val cw=(l%2+w+1)/2; val ch=(t%2+h+1)/2
             return LumaFrame(copy(proxy.planes[0],l,t,w,h),copy(proxy.planes[1],l/2,t/2,cw,ch),
-                copy(proxy.planes[2],l/2,t/2,cw,ch),w,h,proxy.imageInfo.rotationDegrees,timestamp,l,t,proxy.width,proxy.height,proxy.imageInfo.timestamp)
+                copy(proxy.planes[2],l/2,t/2,cw,ch),w,h,proxy.imageInfo.rotationDegrees,timestamp,l,t,proxy.width,proxy.height,proxy.imageInfo.timestamp,receivedNs,realtimeSensor)
         }
     }
 }

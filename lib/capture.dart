@@ -116,6 +116,8 @@ class NativeSource implements CaptureSource {
   @override
   Future<CameraState> tune(Roi roi) =>
       _call('tune', {...roi.toJson(), 'timeoutMs': config.tuneTimeoutMs});
+  Future<CameraState> zoom(double ratio) =>
+      _call('zoom', {'ratio': ratio, 'sessionId': _sessionId});
   Future<CameraState> focusAt(double u, double v) =>
       _call('focusAt', {'u': u, 'v': v});
   Future<CameraState> switchLens(String id) async {
@@ -163,6 +165,14 @@ class NativeSource implements CaptureSource {
           (item['diagnostics'] as Map?)?.cast<String, Object?>(),
         ),
     ]);
+  }
+
+  Future<Map<String, Object?>> qualitySample(Roi roi) async {
+    final sample = await channel
+        .invokeMapMethod<String, Object?>('qualitySample', roi.toJson())
+        .timeout(const Duration(seconds: 8));
+    if (sample == null) throw StateError('没有可用实拍样本');
+    return sample;
   }
 
   Future<Reading> probe(Roi roi) async {

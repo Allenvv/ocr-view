@@ -6,3 +6,4 @@ build/
 coverage/
 .idea/
 /pm25_capture.iml
+/artifacts

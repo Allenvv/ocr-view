@@ -68,8 +68,10 @@ def predict(bundle, image_path):
 
 
 def verdict(text, confidence, truth, low):
-    if NUMBER.fullmatch(text) is None or confidence < low:
+    if NUMBER.fullmatch(text) is None:
         return 'failed'
+    if confidence < low:
+        return 'low_confidence'
     if text == truth:
         return 'exact'
     return 'format_only' if Decimal(text) == Decimal(truth) else 'wrong'
@@ -102,7 +104,7 @@ def main():
             for key, bundle in bundles.items():
                 text, confidence = predict(bundle, args.samples.parent / image)
                 result = verdict(text, confidence, truth, args.low)
-                accepted = confidence >= args.high and result != 'failed'
+                accepted = result not in ('failed', 'low_confidence') and confidence >= args.high
                 summary[key][result] += 1
                 summary[key]['automatic'] += accepted
                 summary[key]['automatic_numeric_correct'] += accepted and result in ('exact', 'format_only')
@@ -113,6 +115,7 @@ def main():
                               counts=dict(counter), exact_rate=counter['exact']/n,
                               numeric_correct_rate=(counter['exact']+counter['format_only'])/n,
                               wrong_rate=counter['wrong']/n, failure_rate=counter['failed']/n,
+                              low_confidence_rate=counter['low_confidence']/n,
                               automatic_coverage=counter['automatic']/n,
                               automatically_accepted_numeric_accuracy=(counter['automatic_numeric_correct']/counter['automatic']
                                                                        if counter['automatic'] else None))))
