@@ -21,7 +21,8 @@ const statuses = ['normal', 'review', 'failed'];
 class Roi {
   final String device;
   final double l, t, r, b;
-  const Roi(this.device, this.l, this.t, this.r, this.b);
+  final bool screen3;
+  const Roi(this.device, this.l, this.t, this.r, this.b, {this.screen3 = true});
   bool get valid =>
       device.trim().isNotEmpty &&
       [l, t, r, b].every((v) => v.isFinite && v >= 0 && v <= 1) &&
@@ -30,6 +31,7 @@ class Roi {
       (r - l) * (b - t) <= .9;
   Map<String, Object> toJson() => {
     'deviceId': device,
+    'screen3': screen3,
     'l': l,
     't': t,
     'r': r,
@@ -41,8 +43,10 @@ class Roi {
     (data['t'] as num).toDouble(),
     (data['r'] as num).toDouble(),
     (data['b'] as num).toDouble(),
+    screen3: data['screen3'] != false,
   );
-  Roi rename(String name) => Roi(name, l, t, r, b);
+  Roi rename(String name) => Roi(name, l, t, r, b, screen3: screen3);
+  Roi withScreen3(bool value) => Roi(device, l, t, r, b, screen3: value);
 }
 
 bool validRois(List<Roi> rois) =>
@@ -54,9 +58,9 @@ bool validRois(List<Roi> rois) =>
 
 // ROIs stay in the rotation-0 viewport; only their display coordinates rotate.
 Roi rotateRoi(Roi r, int turns) => switch (turns % 4) {
-  1 => Roi(r.device, 1 - r.b, r.l, 1 - r.t, r.r),
-  2 => Roi(r.device, 1 - r.r, 1 - r.b, 1 - r.l, 1 - r.t),
-  3 => Roi(r.device, r.t, 1 - r.r, r.b, 1 - r.l),
+  1 => Roi(r.device, 1 - r.b, r.l, 1 - r.t, r.r, screen3: r.screen3),
+  2 => Roi(r.device, 1 - r.r, 1 - r.b, 1 - r.l, 1 - r.t, screen3: r.screen3),
+  3 => Roi(r.device, r.t, 1 - r.r, r.b, 1 - r.l, screen3: r.screen3),
   _ => r,
 };
 
@@ -139,18 +143,21 @@ class Reading {
             : c < config.low
             ? '置信度过低'
             : null);
+    final held = diagnostics?['holdForReview'] == true && failure != null;
     return {
       'device': device,
       'value': failure == null ? number : null,
       'confidence': c,
-      'status': failure != null
+      'status': held
+          ? 'review'
+          : failure != null
           ? 'failed'
           : c >= config.high
           ? 'normal'
           : 'review',
       'text': text,
       'error': failure,
-      if (failure != null && diagnostics != null) 'diagnostics': diagnostics,
+      if (diagnostics != null) 'diagnostics': diagnostics,
       if (config.saveSnapshot && failure != null && snapshot != null)
         'snapshotPgmBase64': snapshot,
     };
@@ -160,7 +167,8 @@ class Reading {
 class FrameReadings {
   final int timestamp;
   final List<Reading> readings;
-  const FrameReadings(this.timestamp, this.readings);
+  final List<Roi>? innerRois;
+  const FrameReadings(this.timestamp, this.readings, {this.innerRois});
 }
 
 typedef DataRowMap = Map<String, Object?>;

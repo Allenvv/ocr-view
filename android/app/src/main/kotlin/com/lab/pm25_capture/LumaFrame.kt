@@ -12,7 +12,7 @@ internal fun inverseY(turns: Int,u: Double,v: Double) = when (turns) {1->1-u;2->
 internal class LumaFrame(
     private val yPlane: ByteArray, private val uPlane: ByteArray, private val vPlane: ByteArray,
     val width: Int, val height: Int, val rotation: Int, val timestamp: Long,
-    private val left: Int, private val top: Int, val sourceWidth: Int, val sourceHeight: Int, val sensorTimeNs: Long, val receivedNs: Long, val realtimeSensor: Boolean
+    val left: Int, val top: Int, val sourceWidth: Int, val sourceHeight: Int, val sensorTimeNs: Long, val receivedNs: Long, val realtimeSensor: Boolean
 ) {
     val chromaOffsetX = left and 1
     val chromaOffsetY = top and 1
@@ -40,6 +40,7 @@ internal class LumaFrame(
         val b = ((298*yy+516*u+128) shr 8).coerceIn(0,255)
         return (255 shl 24) or (r shl 16) or (g shl 8) or b
     }
+    fun nearestColor(u: Double,v: Double): Int = rgb(x(u,v),y(u,v))
     fun interpolatedColor(u: Double, v: Double): Int {
         val x = (rawX(u,v)*width-.5).coerceIn(0.0,width-1.0)
         val y = (rawY(u,v)*height-.5).coerceIn(0.0,height-1.0)

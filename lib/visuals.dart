@@ -5,7 +5,7 @@ import 'domain.dart';
 import 'lab_style.dart';
 
 class RoiCanvas extends StatelessWidget {
-  final List<Roi> rois;
+  final List<Roi> rois, innerRois;
   final int selected;
   final int? texture;
   final double aspect;
@@ -25,6 +25,7 @@ class RoiCanvas extends StatelessWidget {
   const RoiCanvas({
     super.key,
     required this.rois,
+    this.innerRois = const [],
     required this.selected,
     required this.texture,
     required this.aspect,
@@ -75,6 +76,7 @@ class RoiCanvas extends StatelessWidget {
             demo,
           )),
           rois: [for (final r in rois) rotateRoi(r, turns)],
+          innerRois: [for (final r in innerRois) rotateRoi(r, turns)],
           selected: selected,
           boxSize: Size(box.maxWidth, box.maxHeight),
           textureTurns: turns + bufferTurns,
@@ -129,7 +131,7 @@ class RoiCanvas extends StatelessWidget {
 }
 
 class _InteractiveCanvas extends StatefulWidget {
-  final List<Roi> rois;
+  final List<Roi> rois, innerRois;
   final int selected;
   final int? texture;
   final bool demo;
@@ -153,6 +155,7 @@ class _InteractiveCanvas extends StatefulWidget {
     required this.guideTurns,
     required this.crop,
     required this.rois,
+    required this.innerRois,
     required this.selected,
     required this.texture,
     required this.demo,
@@ -357,6 +360,7 @@ class _InteractiveCanvasState extends State<_InteractiveCanvas> {
               Theme.of(context).textTheme.bodyMedium?.fontFamily,
               widget.liveLabels != null,
               widget.guideTurns,
+              widget.innerRois,
             ),
           ),
           if (widget.liveLabels case final labels?)
@@ -493,7 +497,7 @@ class _DemoPreview extends CustomPainter {
 }
 
 class _RoiPaint extends CustomPainter {
-  final List<Roi> list;
+  final List<Roi> list, innerRois;
   final int selected;
   final Roi? draft;
   final int index;
@@ -508,6 +512,7 @@ class _RoiPaint extends CustomPainter {
     this.fontFamily,
     this.hideLabels,
     this.guideTurns,
+    this.innerRois,
   );
   @override
   void paint(Canvas canvas, Size size) {
@@ -571,6 +576,20 @@ class _RoiPaint extends CustomPainter {
       if (draft == null || index != i) draw(list[i], i == selected);
     }
     if (draft != null) draw(draft!, true);
+    for (final roi in innerRois) {
+      canvas.drawRect(
+        Rect.fromLTRB(
+          roi.l * size.width,
+          roi.t * size.height,
+          roi.r * size.width,
+          roi.b * size.height,
+        ),
+        Paint()
+          ..color = Colors.lightGreenAccent
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2,
+      );
+    }
   }
 
   @override
@@ -581,7 +600,8 @@ class _RoiPaint extends CustomPainter {
       index != old.index ||
       fontFamily != old.fontFamily ||
       hideLabels != old.hideLabels ||
-      guideTurns != old.guideTurns;
+      guideTurns != old.guideTurns ||
+      innerRois != old.innerRois;
 }
 
 class TrendChart extends StatelessWidget {

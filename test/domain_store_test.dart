@@ -49,7 +49,11 @@ void main() {
       final executor = NativeDatabase.memory(
         setup: (db) {
           for (final sql in Store.schema) {
-            db.execute(sql.replaceFirst(', viewport_version INTEGER', ''));
+            db.execute(
+              sql
+                  .replaceFirst(', viewport_version INTEGER', '')
+                  .replaceFirst(' raw_text TEXT,', ''),
+            );
           }
           db.execute('PRAGMA user_version=1');
           db.execute(
@@ -105,6 +109,51 @@ void main() {
       expect(Reading('a', value, .99).classify(settings)['status'], 'failed');
     }
   });
+  test(
+    'field hold is review without a numeric value; strict raw keeps leading zero',
+    () async {
+      final db = Store(NativeDatabase.memory());
+      addTearDown(db.close);
+      final second = roi.rename('DEV02');
+      await db.newBatch('field');
+      await db.begin('field', [roi, second], {'mode': 'native'});
+      final held = const Reading('DEV02', '0.13', .91, '笔画不完整', null, {
+        'holdForReview': true,
+      }).classify(settings);
+      expect(held['status'], 'review');
+      expect(held['value'], isNull);
+      final accepted = const Reading('DEV01', '013', .94, null, null, {
+        'candidates': [
+          {'text': '013', 'adopted': true},
+        ],
+      }).classify(settings);
+      await db.writeRound('field', 1001, 1000, 1000, [
+        accepted,
+        held,
+      ], trace: true);
+      await db.evidence('field', 2000, {
+        'device': 'DEV01',
+        'status': 'missing',
+        'error': '超时',
+      });
+      expect(
+        (await db.records('field', 'normal', 0)).single['raw_text'],
+        '013',
+      );
+      final log = await db.evidencePage('field', 0);
+      expect(log, hasLength(3));
+      expect(log.first['content'], contains('"adopted":true'));
+      expect(log.last['content'], contains('"status":"missing"'));
+    },
+  );
+
+  test('screen format survives JSON and canonical rotation', () {
+    final generic = roi.withScreen3(false);
+    expect(Roi.fromJson(generic.toJson()).screen3, isFalse);
+    expect(rotateRoi(generic, 1).screen3, isFalse);
+    expect(generic.rename('changed').screen3, isFalse);
+  });
+
   test('CSV escapes text and neutralizes formulas', () {
     expect(
       csvLine(['a,b', 'a"b', '=2+2', null, 3]),

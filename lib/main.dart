@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
+import 'package:uuid/uuid.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/services.dart' show DeviceOrientation, SystemChrome;
@@ -380,6 +381,17 @@ class _HomeState extends State<Home> {
                                 '会删除该批次及其全部记录和关联日志。',
                               ) &&
                               mounted) {
+                            final frozen =
+                                jsonDecode(row['config'] as String) as Map;
+                            if (frozen['fieldEvidenceKey']
+                                case final String key) {
+                              if (Platform.isAndroid) {
+                                await NativeSource.channel.invokeMethod<bool>(
+                                  'evidenceDelete',
+                                  key,
+                                );
+                              }
+                            }
                             await store.deleteBatch(row['id'] as String);
                             if (mounted) refresh();
                           }
@@ -454,6 +466,12 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
   int? wantedExposure;
   final Map<String, List<Roi>> lensDrafts = {};
   bool lensReview = false;
+  bool traceField = false;
+  List<Roi> get activeInner => switch (source) {
+    NativeSource native when native.innerTurns == camera?.turns =>
+      native.innerRois,
+    _ => const [],
+  };
   Offset? focusPoint;
   bool? focusSuccess;
   int? get exposureIndex =>
@@ -625,11 +643,42 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
       );
     }
     if (!mounted || leaving) return;
+    if (Platform.isAndroid && input is NativeSource) {
+      await input.prepareRows(rois);
+      if (!mounted || leaving) return;
+      final missing = rois
+          .where(
+            (roi) =>
+                roi.screen3 &&
+                !input.innerRois.any((r) => r.device == roi.device),
+          )
+          .toList();
+      if (missing.isNotEmpty) {
+        setState(() {});
+        if (missing.length == rois.length && !traceField) {
+          throw StateError(
+            '未定位到完整数字行：${missing.map((r) => r.device).join('、')}。请检查外框亮度和屏幕完整性；非三位整数屏请切换为通用外框。',
+          );
+        }
+        notice(
+          context,
+          '${missing.map((r) => r.device).join('、')} 暂停自动入库；其余 ROI 继续采集',
+        );
+      }
+      if (traceField) {
+        final key = const Uuid().v4().replaceAll('-', '');
+        await NativeSource.channel.invokeMethod<String>('evidenceDir', key);
+        input.evidenceKey = key;
+      }
+    }
+    if (!mounted || leaving) return;
     await store.begin(id, rois, {
       ...state.snapshot,
       ...config.toJson(),
       'mode': 'native',
       'hardwareValidation': hardwareValidation,
+      if (input is NativeSource && input.evidenceKey != null)
+        'fieldEvidenceKey': input.evidenceKey,
     });
     batch = await store.batchById(id);
     loop = CaptureLoop(
@@ -807,12 +856,22 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
     await reload();
   }
 
-  Future<void> export({bool failures = false}) async {
+  Future<void> export({bool failures = false, File? destination}) async {
     final safe = id.replaceAll(RegExp(r'[^a-zA-Z0-9_.-]'), '_');
     final name =
         '${demo ? 'DEMO_' : ''}${safe.isEmpty ? 'batch' : safe}${failures ? '_ocr_failures' : ''}.csv';
-    final out = StringBuffer('\uFEFF');
-    out.write(
+    final sink = destination?.openWrite();
+    final out = StringBuffer();
+    void emit(String value) {
+      if (sink == null) {
+        out.write(value);
+      } else {
+        sink.write(value);
+      }
+    }
+
+    emit('\uFEFF');
+    emit(
       csvLine(
         failures
             ? ['timestamp_ms', 'time_str', 'batch_id', 'content', 'type']
@@ -834,6 +893,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
                 'model_sha256',
                 'cycle_ms',
                 'roi_index',
+                'raw_text',
               ],
       ),
     );
@@ -847,7 +907,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
           ? await store.ocrLogs(id, after)
           : await store.exportPage(id, after);
       for (final row in rows) {
-        out.write(
+        emit(
           csvLine(
             failures
                 ? [
@@ -875,12 +935,18 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
                     frozen['modelSha256'],
                     frozen['period'],
                     roiIndexes[row['device']],
+                    row['raw_text'],
                   ],
           ),
         );
       }
+      await sink?.flush();
       if (rows.length < 1000) break;
       after = rows.last['id'] as int;
+    }
+    if (sink != null) {
+      await sink.close();
+      return;
     }
     final bytes = Uint8List.fromList(utf8.encode(out.toString()));
     final path = await FilePicker.platform.saveFile(
@@ -894,6 +960,69 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
     if (!Platform.isAndroid) await File(path).writeAsBytes(bytes, flush: true);
     await store.log('action', '导出 $name', id);
     if (mounted) notice(context, '已导出 $name');
+  }
+
+  String? get fieldEvidenceKey =>
+      (jsonDecode(batch['config'] as String) as Map)['fieldEvidenceKey']
+          as String?;
+
+  Future<void> exportEvidence() async {
+    final key = fieldEvidenceKey;
+    if (!Platform.isAndroid || key == null || status != 2) return;
+    final path = await NativeSource.channel.invokeMethod<String>(
+      'evidenceDir',
+      key,
+    );
+    if (path == null) throw StateError('诊断目录不可用');
+    await export(destination: File('$path/readings.csv'));
+    final jsonl = File('$path/candidates.jsonl').openWrite();
+    final csv = File('$path/scheduled.csv').openWrite();
+    csv.write(
+      csvLine([
+        'batch',
+        'scheduled_at_ms',
+        'device_id',
+        'status',
+        'value',
+        'raw_text',
+        'error',
+      ]),
+    );
+    try {
+      var after = 0;
+      while (true) {
+        final rows = await store.evidencePage(id, after);
+        for (final row in rows) {
+          final content = row['content'] as String;
+          final data = jsonDecode(content) as Map;
+          jsonl.writeln(content);
+          csv.write(
+            csvLine([
+              id,
+              data['scheduledAtMs'],
+              data['device'],
+              data['status'],
+              data['value'],
+              data['text'],
+              data['error'],
+            ]),
+          );
+        }
+        await jsonl.flush();
+        await csv.flush();
+        if (rows.length < 1000) break;
+        after = rows.last['id'] as int;
+      }
+    } finally {
+      await jsonl.close();
+      await csv.close();
+    }
+    final safe = id.replaceAll(RegExp(r'[^a-zA-Z0-9_.-]'), '_');
+    final saved = await NativeSource.channel.invokeMethod<bool>(
+      'evidenceExport',
+      {'key': key, 'name': '$safe-field-evidence.zip'},
+    );
+    if (saved == true && mounted) notice(context, '已导出逐帧诊断包');
   }
 
   List<String> get startBlockers => [
@@ -1009,6 +1138,11 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
                   itemBuilder: (c, i) => ListTile(
                     leading: const Icon(Icons.crop_free),
                     title: Text(rois[i].device),
+                    subtitle: Platform.isAndroid
+                        ? Text(
+                            rois[i].screen3 ? '三位整数屏 · 自动数字内框' : '通用外框 · 允许小数',
+                          )
+                        : null,
                     selected: i == selected,
                     onTap: () => Navigator.pop(c, i),
                     trailing: Row(
@@ -1022,6 +1156,13 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
                             icon: const Icon(Icons.fact_check_outlined),
                             onPressed: () =>
                                 Navigator.pop(c, rois.length * 2 + i),
+                          ),
+                        if (Platform.isAndroid)
+                          IconButton(
+                            tooltip: '切换三位屏／通用外框',
+                            icon: const Icon(Icons.pin_outlined),
+                            onPressed: () =>
+                                Navigator.pop(c, rois.length * 3 + i),
                           ),
                         IconButton(
                           tooltip: '编辑设备编号',
@@ -1044,6 +1185,13 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
       ),
     );
     if (i == null || !mounted) return;
+    if (i >= rois.length * 3) {
+      final n = i - rois.length * 3;
+      setState(
+        () => rois = [...rois]..[n] = rois[n].withScreen3(!rois[n].screen3),
+      );
+      return;
+    }
     if (i >= rois.length * 2) {
       await run(() => exportQualitySample(rois[i - rois.length * 2]));
       return;
@@ -1085,7 +1233,13 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
       final value = row?['value'] as num?;
       labels[roi.device] = current == null || !current.active
           ? '已暂停'
-          : current.droppedLatest || row?['status'] == 'failed'
+          : current.droppedLatest
+          ? '本轮丢拍'
+          : row?['status'] == 'review' && value == null
+          ? '待复核（未入值）'
+          : (row?['diagnostics'] as Map?)?['locationState'] == 'unlocated'
+          ? '未定位数字行'
+          : row?['status'] == 'failed'
           ? '识别失败'
           : value == null
           ? '等待采样'
@@ -1104,6 +1258,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
             demo: false,
             onSelect: (_) {},
             liveLabels: labels,
+            innerRois: activeInner,
           );
     return Card(
       margin: fullscreen ? EdgeInsets.zero : null,
@@ -1391,6 +1546,22 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
       final toolbar = Row(
         mainAxisSize: MainAxisSize.min,
         children: [
+          if (Platform.isAndroid && !demo)
+            IconButton(
+              tooltip: traceField ? '关闭测试证据记录' : '开启测试证据记录',
+              isSelected: traceField,
+              icon: const Icon(Icons.photo_camera_outlined),
+              selectedIcon: const Icon(Icons.photo_camera),
+              onPressed: busy
+                  ? null
+                  : () {
+                      setState(() => traceField = !traceField);
+                      notice(
+                        context,
+                        traceField ? '本批将逐帧记录 ROI 测试证据' : '已关闭测试证据记录',
+                      );
+                    },
+            ),
           if (!demo)
             IconButton(
               tooltip: '重连相机',
@@ -1454,6 +1625,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
                   : camera!.canonicalAspect,
               cover: true,
               guideTurns: demo ? 0 : -(camera?.turns ?? 0),
+              innerRois: activeInner,
               bufferTurns: camera?.bufferTurns ?? 0,
               crop: camera?.crop,
               demo: demo,
@@ -1480,7 +1652,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
                           rois.add(r);
                           selected = rois.length - 1;
                         } else {
-                          rois[i] = r;
+                          rois[i] = r.withScreen3(rois[i].screen3);
                         }
                       });
                     },
@@ -1696,6 +1868,12 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
 
   Widget batchMenu() => MenuAnchor(
     menuChildren: [
+      if (Platform.isAndroid && fieldEvidenceKey != null)
+        MenuItemButton(
+          onPressed: busy || status != 2 ? null : () => run(exportEvidence),
+          leadingIcon: const Icon(Icons.folder_zip_outlined),
+          child: const Text('导出逐帧诊断包（结束后）'),
+        ),
       MenuItemButton(
         onPressed: busy ? null : () => run(() => export()),
         leadingIcon: const Icon(Icons.ios_share_rounded),

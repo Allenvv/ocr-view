@@ -13,7 +13,7 @@ class Store extends GeneratedDatabase {
             ),
       );
   @override
-  int get schemaVersion => 2;
+  int get schemaVersion => 3;
   @override
   Iterable<TableInfo<Table, dynamic>> get allTables => const [];
   @override
@@ -29,6 +29,9 @@ class Store extends GeneratedDatabase {
           'ALTER TABLE templates ADD COLUMN viewport_version INTEGER',
         );
       }
+      if (from < 3) {
+        await customStatement('ALTER TABLE records ADD COLUMN raw_text TEXT');
+      }
     },
     beforeOpen: (_) async {
       await customStatement('PRAGMA foreign_keys=ON');
@@ -43,7 +46,7 @@ class Store extends GeneratedDatabase {
     '''CREATE TABLE records(id INTEGER PRIMARY KEY AUTOINCREMENT, batch TEXT NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
       device TEXT NOT NULL, timestamp INTEGER NOT NULL, scheduled INTEGER NOT NULL, interval INTEGER NOT NULL,
       value REAL, original_value REAL, confidence REAL NOT NULL, manual INTEGER NOT NULL DEFAULT 0,
-      remark TEXT NOT NULL DEFAULT '', status TEXT NOT NULL CHECK(status IN ('normal','review','failed')))''',
+      remark TEXT NOT NULL DEFAULT '', raw_text TEXT, status TEXT NOT NULL CHECK(status IN ('normal','review','failed')))''',
     'CREATE INDEX records_time ON records(batch,timestamp,id)',
     'CREATE INDEX records_device_time ON records(batch,device,timestamp)',
     'CREATE INDEX records_status ON records(batch,status,id)',
@@ -125,12 +128,13 @@ class Store extends GeneratedDatabase {
     int timestamp,
     int scheduled,
     int period,
-    List<DataRowMap> readings,
-  ) => transaction(() async {
+    List<DataRowMap> readings, {
+    bool trace = false,
+  }) => transaction(() async {
     for (final r in readings) {
       await customStatement(
-        '''INSERT INTO records(batch,device,timestamp,scheduled,interval,value,original_value,confidence,status)
-        VALUES(?,?,?,?,?,?,?,?,?)''',
+        '''INSERT INTO records(batch,device,timestamp,scheduled,interval,value,original_value,confidence,status,raw_text)
+        VALUES(?,?,?,?,?,?,?,?,?,?)''',
         [
           id,
           r['device'],
@@ -141,8 +145,16 @@ class Store extends GeneratedDatabase {
           r['value'],
           r['confidence'],
           r['status'],
+          r['text'],
         ],
       );
+      if (trace) {
+        await evidence(id, scheduled, {
+          ...r,
+          'snapshotPgmBase64': null,
+          'frameAtMs': timestamp,
+        });
+      }
       if (r['error'] != null) {
         await log(
           'ocr',
@@ -156,6 +168,16 @@ class Store extends GeneratedDatabase {
       }
     }
   });
+  Future<void> evidence(String id, int scheduled, DataRowMap payload) => log(
+    'evidence',
+    jsonEncode({'batch': id, 'scheduledAtMs': scheduled, ...payload}),
+    id,
+  );
+  Future<List<DataRowMap>> evidencePage(String id, int after) => query(
+    "SELECT id, content FROM logs WHERE batch=? AND type='evidence' AND id>? ORDER BY id LIMIT 1000",
+    [Variable(id), Variable(after)],
+  );
+
   Future<List<DataRowMap>> records(String id, String filter, int offset) {
     final condition = filter == 'manual'
         ? ' AND manual=1'

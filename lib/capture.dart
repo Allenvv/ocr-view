@@ -130,6 +130,25 @@ class NativeSource implements CaptureSource {
   Future<CameraState> exposure(int index) =>
       _call('exposure', {'index': index});
 
+  String? evidenceKey;
+  int? scheduledAt;
+  List<Roi> innerRois = const [];
+  int? innerTurns;
+
+  Future<void> prepareRows(List<Roi> rois) async {
+    final data = await channel
+        .invokeMapMethod<String, Object?>('prepareRows', {
+          'rois': rois.map((roi) => roi.toJson()).toList(),
+          'sessionId': _sessionId,
+        })
+        .timeout(const Duration(seconds: 4));
+    innerTurns = data?['innerTurns'] as int?;
+    innerRois = [
+      for (final row in data?['innerRois'] as List? ?? [])
+        Roi.fromJson(row as Map),
+    ];
+  }
+
   @override
   Future<FrameReadings> sample(List<Roi> rois, int budgetMs) async {
     final elapsed = Stopwatch()..start();
@@ -138,6 +157,8 @@ class NativeSource implements CaptureSource {
           'rois': rois.map((r) => r.toJson()).toList(),
           'budgetMs': budgetMs,
           'sessionId': _sessionId,
+          'evidenceKey': evidenceKey,
+          'scheduledAtMs': scheduledAt,
           'saveSnapshot': config.saveSnapshot,
           'low': config.low,
         })
@@ -152,6 +173,10 @@ class NativeSource implements CaptureSource {
     }
     if (result == null || result['pending'] == true) {
       throw StateError('无帧或采集超时');
+    }
+    if (result['innerRois'] case final List rows) {
+      innerTurns = result['innerTurns'] as int?;
+      innerRois = [for (final row in rows) Roi.fromJson(row as Map)];
     }
     return FrameReadings(result['timestampMs'] as int, [
       for (final item in result['readings'] as List)
@@ -309,7 +334,22 @@ class CaptureLoop {
     );
   }
 
+  bool get tracing =>
+      source is NativeSource && (source as NativeSource).evidenceKey != null;
+
+  Future<void> _traceMissing(int scheduled, String reason) async {
+    if (!tracing) return;
+    for (final roi in rois) {
+      await store.evidence(id, scheduled, {
+        'device': roi.device,
+        'status': 'missing',
+        'error': reason,
+      });
+    }
+  }
+
   Future<void> _drop(int scheduled, int elapsed, String reason) async {
+    await _traceMissing(scheduled, reason);
     latestRound = const {};
     droppedLatest = true;
     _timeoutStreak++;
@@ -333,6 +373,9 @@ class CaptureLoop {
         FrameReadings? frame;
         Object? issue;
         try {
+          if (source case final NativeSource native) {
+            native.scheduledAt = scheduled;
+          }
           frame = await source.sample(rois, budget - (started - slot));
         } catch (e) {
           issue = e;
@@ -340,7 +383,10 @@ class CaptureLoop {
         final took = _elapsed.elapsedMilliseconds - slot;
         durations.add(took);
         if (durations.length > 300) durations.removeAt(0);
-        if (!_active) return;
+        if (!_active) {
+          await _traceMissing(scheduled, '批次暂停或结束，未采用本拍结果');
+          return;
+        }
         if (issue is PlatformException &&
             const [
               'camera_lost',
@@ -349,6 +395,7 @@ class CaptureLoop {
               'model_lost',
             ].contains(issue.code)) {
           _active = false;
+          await _traceMissing(scheduled, issue.message ?? issue.code);
           await store.stop(id, issue.message ?? issue.code);
           onFatal(issue.message ?? issue.code);
           return;
@@ -378,6 +425,7 @@ class CaptureLoop {
             scheduled,
             config.period,
             readings,
+            trace: tracing,
           );
           latestRound = {
             for (final row in readings) row['device'] as String: row,

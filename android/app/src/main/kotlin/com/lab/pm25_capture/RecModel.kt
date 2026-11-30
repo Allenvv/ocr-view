@@ -11,6 +11,7 @@ import org.json.JSONObject
 import java.nio.FloatBuffer
 import java.security.MessageDigest
 import kotlin.math.ceil
+import kotlin.math.roundToInt
 
 /** Offline, recognition-only PaddleOCR export; no detection or network calls. */
 internal class RecModel(private val assets: AssetManager) : AutoCloseable {
@@ -81,7 +82,7 @@ internal class RecModel(private val assets: AssetManager) : AutoCloseable {
         }
     }
 
-    fun recognize(frame: LumaFrame, roi: Map<*,*>, displayTurns: Int, bandBalance: Boolean = false): Map<String,Any> {
+    fun recognize(frame: LumaFrame, roi: Map<*,*>, displayTurns: Int, bandBalance: Boolean = false, evidence: ((ScreenPixels) -> Unit)? = null): Map<String,Any> {
         val id = roi["deviceId"] as String
         val diagnostics = mutableMapOf<String, Any>()
         return try {
@@ -119,6 +120,14 @@ internal class RecModel(private val assets: AssetManager) : AutoCloseable {
             diagnostics["lumaP05"] = percentile(5)
             diagnostics["lumaP95"] = percentile(95)
             if (bandBalance) balanceBands(resizedWidth, (frame.rotation / 90 + displayTurns) % 2 != 0)
+            if (evidence != null) {
+                // Visual copy of the actual BGR tensor after resize/padding;
+                // zero in the normalized tensor displays as mid-gray.
+                fun value(i:Int) = ((tensor[i]*scale+mean)*255).roundToInt().coerceIn(0,255)
+                evidence(ScreenPixels(w,h,IntArray(planeSize) { i ->
+                    0xff000000.toInt() or (value(planeSize*2+i) shl 16) or (value(planeSize+i) shl 8) or value(i)
+                }))
+            }
             OnnxTensor.createTensor(environment, FloatBuffer.wrap(tensor),longArrayOf(1,3,h.toLong(),w.toLong())).use { value ->
                 session.run(mapOf(input to value)).use { result ->
                     val steps=(result[0].value as Array<*>).single() as Array<*>
