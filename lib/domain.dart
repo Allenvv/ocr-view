@@ -22,7 +22,16 @@ class Roi {
   final String device;
   final double l, t, r, b;
   final bool screen3;
-  const Roi(this.device, this.l, this.t, this.r, this.b, {this.screen3 = true});
+  final List<(double, double)> quad;
+  const Roi(
+    this.device,
+    this.l,
+    this.t,
+    this.r,
+    this.b, {
+    this.screen3 = true,
+    this.quad = const [],
+  });
   bool get valid =>
       device.trim().isNotEmpty &&
       [l, t, r, b].every((v) => v.isFinite && v >= 0 && v <= 1) &&
@@ -44,6 +53,10 @@ class Roi {
     (data['r'] as num).toDouble(),
     (data['b'] as num).toDouble(),
     screen3: data['screen3'] != false,
+    quad: [
+      for (final xy in data['quad'] as List? ?? const [])
+        ((xy[0] as num).toDouble(), (xy[1] as num).toDouble()),
+    ],
   );
   Roi rename(String name) => Roi(name, l, t, r, b, screen3: screen3);
   Roi withScreen3(bool value) => Roi(device, l, t, r, b, screen3: value);
@@ -57,12 +70,31 @@ bool validRois(List<Roi> rois) =>
         rois.length;
 
 // ROIs stay in the rotation-0 viewport; only their display coordinates rotate.
-Roi rotateRoi(Roi r, int turns) => switch (turns % 4) {
-  1 => Roi(r.device, 1 - r.b, r.l, 1 - r.t, r.r, screen3: r.screen3),
-  2 => Roi(r.device, 1 - r.r, 1 - r.b, 1 - r.l, 1 - r.t, screen3: r.screen3),
-  3 => Roi(r.device, r.t, 1 - r.r, r.b, 1 - r.l, screen3: r.screen3),
-  _ => r,
-};
+Roi rotateRoi(Roi r, int turns) {
+  final q = [
+    for (final (x, y) in r.quad)
+      switch (turns % 4) {
+        1 => (1 - y, x),
+        2 => (1 - x, 1 - y),
+        3 => (y, 1 - x),
+        _ => (x, y),
+      },
+  ];
+  return switch (turns % 4) {
+    1 => Roi(r.device, 1 - r.b, r.l, 1 - r.t, r.r, screen3: r.screen3, quad: q),
+    2 => Roi(
+      r.device,
+      1 - r.r,
+      1 - r.b,
+      1 - r.l,
+      1 - r.t,
+      screen3: r.screen3,
+      quad: q,
+    ),
+    3 => Roi(r.device, r.t, 1 - r.r, r.b, 1 - r.l, screen3: r.screen3, quad: q),
+    _ => r,
+  };
+}
 
 class CaptureConfig {
   final int period, window, tuneTimeoutMs;

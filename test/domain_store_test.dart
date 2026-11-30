@@ -185,4 +185,59 @@ void main() {
       expect(await store.exportPage('demo', 0), isEmpty);
     },
   );
+  test(
+    'retains every slot of a 48-second gap and audits manual backfill',
+    () async {
+      final store = Store(NativeDatabase.memory());
+      addTearDown(store.close);
+      await store.newBatch('field', 'test', 'person', '');
+      await store.begin('field', [roi], {'mode': 'native', 'period': 1000});
+      for (var i = 0; i < 48; i++) {
+        final slot = (i + 1) * 1000;
+        await store.writeRound('field', slot, slot, 1000, [
+          {
+            'device': roi.device,
+            'text': '95',
+            'confidence': .96,
+            'value': null,
+            'status': 'review',
+            'diagnostics': {
+              'candidates': [
+                {
+                  'index': 0,
+                  'outerImage': 'frames/$slot/roi-1/frame-0-outer.png',
+                },
+              ],
+            },
+          },
+        ], trace: true);
+      }
+      final points = await store.trend('field', 0, 60000);
+      expect(points.length, 48);
+      expect(
+        points.every((r) => r['value'] == null && r['raw_text'] == '95'),
+        isTrue,
+      );
+      final target = points[20];
+      final evidence = (await store.slotEvidence('field', 21000)).single;
+      expect(
+        evidence['content'],
+        contains('frames/21000/roi-1/frame-0-outer.png'),
+      );
+      await store.correct(
+        target['id'] as int,
+        'field',
+        92,
+        'verified from frame',
+      );
+      final after = (await store.trend('field', 0, 60000))[20];
+      expect(after['value'], 92);
+      expect(after['original_value'], isNull);
+      expect(after['raw_text'], '95');
+      expect(
+        (await store.logs('field')).first['content'],
+        contains('"previousValue":null'),
+      );
+    },
+  );
 }

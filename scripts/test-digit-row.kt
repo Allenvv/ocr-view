@@ -18,6 +18,27 @@ fun main(args: Array<String>) {
         val digits=checkNotNull(DigitRow.locate(r-l,b-t,cropped))
         check(DigitRow.decodeSegments(r-l,b-t,cropped,digits)==truth) { "failed segment decode for $name" }
         check(DigitRow.oneOrSeven(r-l,b-t,cropped,digits,1)=='1')
+        val pose=checkNotNull(RowPose.locate(ScreenPixels(w,h,rgb)))
+        val normalized=pose.image.crop(pose.hit.box)
+        val shape=pose.pose.cropHit(normalized,pose.hit,pose.hit.box)
+        check(DigitRow.decodeSegments(normalized.w,normalized.h,normalized.rgb,shape)==truth) { "row pose regressed $name angle=${pose.pose.angle} box=${pose.hit.box} decoded=${DigitRow.decodeSegments(normalized.w,normalized.h,normalized.rgb,shape)} zero=$hit" }
+    }
+    val followup=File("docs/ocr-field-followup-2026-11-30/images")
+    for (name in listOf("dev01-886.png","dev02-886.png")) {
+        val raw=ImageIO.read(File(followup,name))
+        val pixels=ScreenPixels(raw.width,raw.height,raw.getRGB(0,0,raw.width,raw.height,null,0,raw.width))
+        val fit=checkNotNull(RowPose.locate(pixels)) { "field fixture not located: $name" }
+        val crop=fit.image.crop(fit.hit.box)
+        val row=fit.pose.relativeHit(fit.hit,fit.hit.box)
+        if(name.startsWith("dev02")) {
+            check(fit.pose.angle<0 && crop.w>=36) { "DEV02 tilt or full three-digit extent was lost" }
+            check(fit.pose.quad(fit.hit.box,fit.image).all { (x,y)-> x in 0.0..1.0 && y in 0.0..1.0 })
+        }
+        val text=DigitRow.decodeSegments(crop.w,crop.h,crop.rgb,row)
+        println("$name angle=${fit.pose.angle}, box=${fit.hit.box}, decoded=$text")
+        val output=java.awt.image.BufferedImage(crop.w,crop.h,java.awt.image.BufferedImage.TYPE_INT_RGB)
+        output.setRGB(0,0,crop.w,crop.h,crop.rgb,0,crop.w)
+        ImageIO.write(output,"png",File(System.getProperty("java.io.tmpdir"),"rectified-$name"))
     }
     // Synthetic independent check: a real seven has a lit top bar in its own cell, not on the labels.
     val w=155; val h=82; val pixels=IntArray(w*h)
@@ -33,6 +54,22 @@ fun main(args: Array<String>) {
     check(DigitRow.decodeSegments(w,h,pixels,hit)=="073")
     check(DigitRow.oneOrSeven(w,h,pixels,hit,1)=='7')
     check(DigitRow.locate(w,h,IntArray(w*h))==null)
+    check(RowPose.locate(ScreenPixels(w,h,IntArray(w*h){0xff686868.toInt()}))==null)
+    for(angle in listOf(-16,16)) {
+        val padded=ScreenPixels(w+40,h+40,IntArray((w+40)*(h+40)) { i ->
+            val x=i%(w+40)-20; val y=i/(w+40)-20
+            if(x in 0 until w && y in 0 until h) pixels[y*w+x] else 0
+        })
+        val rotated=RowPose(angle).rectify(padded)
+        val fit=checkNotNull(RowPose.locate(rotated)) { "tilted genuine 07x at $angle" }
+        check(kotlin.math.abs(fit.pose.angle+angle)<=8)
+    }
+    val trapezoid=DigitRow.Hit(DigitRow.Box(8,17,112,86),listOf(DigitRow.Box(10,18,38,83),DigitRow.Box(48,21,76,79),DigitRow.Box(84,24,110,75)),1.0)
+    val pose=RowPose(0).refine(trapezoid,trapezoid.copy())
+    check(pose.kind=="perspective")
+    val quad=pose.quad(trapezoid.box,ScreenPixels(128,100,IntArray(12800)))
+    check(quad[0].second<quad[1].second && quad[3].second>quad[2].second)
+    check(RowPose(0).refine(trapezoid,trapezoid.copy(digits=hit.digits)).kind=="identity")
     check(!DigitRow.consistent(hit.box,hit.box.copy(l=hit.box.l+20)))
     check(FieldReadDecision.resolve("073","013",listOf(null,'1',null),listOf("013"))=="013")
     check(FieldReadDecision.resolve("073","073",listOf(null,'7',null),listOf("073"))=="073")

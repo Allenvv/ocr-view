@@ -82,7 +82,7 @@ internal class RecModel(private val assets: AssetManager) : AutoCloseable {
         }
     }
 
-    fun recognize(frame: LumaFrame, roi: Map<*,*>, displayTurns: Int, bandBalance: Boolean = false, evidence: ((ScreenPixels) -> Unit)? = null): Map<String,Any> {
+    fun recognize(frame: LumaFrame, roi: Map<*,*>, displayTurns: Int, bandBalance: Boolean = false, evidence: ((ScreenPixels) -> Unit)? = null, rectified: ScreenPixels? = null): Map<String,Any> {
         val id = roi["deviceId"] as String
         val diagnostics = mutableMapOf<String, Any>()
         return try {
@@ -91,7 +91,7 @@ internal class RecModel(private val assets: AssetManager) : AutoCloseable {
             val boxW = (r-l)*frame.uprightWidth
             val boxH = (b-t)*frame.uprightHeight
             require(listOf(l,t,r,b).all { it.isFinite() && it in 0.0..1.0 } && boxW >= 2 && boxH >= 2) { "识别框过小或越界" }
-            val aspect = if (displayTurns % 2 == 0) boxW/boxH else boxH/boxW
+            val aspect = if (rectified != null) rectified.w.toDouble()/rectified.h else if (displayTurns % 2 == 0) boxW/boxH else boxH/boxW
             val resizedWidth = ceil(h*aspect).toInt().coerceIn(1, w)
             diagnostics.putAll(mapOf("roiWidthPx" to (if (displayTurns % 2 == 0) boxW else boxH).toInt(),
                 "roiHeightPx" to (if (displayTurns % 2 == 0) boxH else boxW).toInt(),
@@ -101,7 +101,7 @@ internal class RecModel(private val assets: AssetManager) : AutoCloseable {
             for (y in 0 until h) for (x in 0 until resizedWidth) {
                 val px=(x+.5)/resizedWidth; val py=(y+.5)/h
                 val u=l+(r-l)*inverseX(displayTurns,px,py); val v=t+(b-t)*inverseY(displayTurns,px,py)
-                val pixel = frame.interpolatedColor(u, v)
+                val pixel = rectified?.let { it.color(px*it.w,py*it.h) } ?: frame.interpolatedColor(u, v)
                 if ((x + y) % 4 == 0) {
                     val luma = ((77 * ((pixel shr 16) and 255)) + (150 * ((pixel shr 8) and 255)) + (29 * (pixel and 255))) shr 8
                     histogram[luma]++

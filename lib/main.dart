@@ -466,7 +466,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
   int? wantedExposure;
   final Map<String, List<Roi>> lensDrafts = {};
   bool lensReview = false;
-  bool traceField = false;
+  bool traceField = hardwareValidation;
   List<Roi> get activeInner => switch (source) {
     NativeSource native when native.innerTurns == camera?.turns =>
       native.innerRois,
@@ -655,14 +655,9 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
           .toList();
       if (missing.isNotEmpty) {
         setState(() {});
-        if (missing.length == rois.length && !traceField) {
-          throw StateError(
-            '未定位到完整数字行：${missing.map((r) => r.device).join('、')}。请检查外框亮度和屏幕完整性；非三位整数屏请切换为通用外框。',
-          );
-        }
         notice(
           context,
-          '${missing.map((r) => r.device).join('、')} 暂停自动入库；其余 ROI 继续采集',
+          '${missing.map((r) => r.device).join('、')} 将自动重试定位；其余 ROI 继续采集',
         );
       }
       if (traceField) {
@@ -676,6 +671,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
       ...state.snapshot,
       ...config.toJson(),
       'mode': 'native',
+      'fieldEvidenceEnabled': traceField && input is NativeSource,
       'hardwareValidation': hardwareValidation,
       if (input is NativeSource && input.evidenceKey != null)
         'fieldEvidenceKey': input.evidenceKey,
@@ -700,6 +696,12 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
     );
     updateOrientationPolicy();
     loop!.resume();
+    if (mounted) {
+      notice(
+        context,
+        fieldEvidenceKey != null ? '已开启逐 ROI 现场证据' : '本批未开启逐 ROI 现场证据',
+      );
+    }
     await reload();
   }
 
@@ -795,7 +797,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
       await store.saveTemplate(
         result.single,
         rois,
-        viewportVersion: camera?.data['viewportVersion'] as int? ?? 1,
+        viewportVersion: camera?.data['viewportSchemaVersion'] as int? ?? 1,
       );
     }
     if (mounted && result != null) notice(context, '模板已保存');
@@ -1083,12 +1085,90 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
     if (input is! NativeSource || !Platform.isAndroid) return;
     final sample = await input.qualitySample(roi);
     if (!mounted || source != input) return;
+    Future<void> audit(String phase) async {
+      if (input != source) return;
+      final before = sample['viewportBefore'] as Map;
+      var report = await input.state();
+      final wait = Stopwatch()..start();
+      Future<void> waitForFrame() async {
+        while (mounted &&
+            input == source &&
+            report.data['sessionId'] == before['sessionId'] &&
+            report.data['newFrameConfirmed'] != true &&
+            wait.elapsedMilliseconds < 1800) {
+          await Future<void>.delayed(const Duration(milliseconds: 60));
+          report = await input.state();
+        }
+      }
+
+      await waitForFrame();
+      final expected = (before['zoomRatio'] as num?)?.toDouble();
+      final current = (report.data['zoomRatio'] as num?)?.toDouble();
+      Object? recoveryError;
+      if (mounted &&
+          input == source &&
+          expected != null &&
+          current != null &&
+          report.data['sessionId'] == before['sessionId'] &&
+          report.data['lensId'] == before['lensId'] &&
+          (expected - current).abs() > .005) {
+        try {
+          report = await input.zoom(expected);
+          wait.reset();
+          await waitForFrame();
+        } catch (error) {
+          recoveryError = error.toString();
+        }
+      }
+      final data = report.data;
+      if (mounted && input == source) setState(() => camera = report);
+      await store.log(
+        'camera',
+        jsonEncode({
+          'operation': 'qualitySample',
+          'phase': phase,
+          'restoreError': ?recoveryError,
+          'before': sample['viewportBefore'],
+          'after': {
+            for (final k in [
+              'sessionId',
+              'lensId',
+              'zoomRatio',
+              'viewportVersion',
+              'newFrameConfirmed',
+              'displayTurns',
+            ])
+              k: data[k],
+          },
+        }),
+        id,
+      );
+      if (mounted &&
+          (recoveryError != null ||
+              data['sessionId'] != before['sessionId'] ||
+              data['lensId'] != before['lensId'])) {
+        notice(context, '相机会话或倍率未能恢复，请重新确认取景与 ROI');
+      }
+    }
+
+    await store.log(
+      'camera',
+      jsonEncode({
+        'operation': 'qualitySample',
+        'phase': 'frame',
+        'before': sample['viewportBefore'],
+        'after': sample['viewportAfter'],
+      }),
+      id,
+    );
+    if (!mounted) return;
     final image = sample.remove('image') as Uint8List;
     final text = sample['text']?.toString() ?? '';
     final truth = await showDialog<List<String>>(
       context: context,
       builder: (context) => _QualityTruthDialog(image: image),
     );
+    await audit('truthDialogClosed');
     if (!mounted || truth == null) return;
     final name = 'PM25-sample-${sample['timestampMs']}.json';
     final payload = <String, Object?>{
@@ -1106,6 +1186,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
       fileName: name,
       bytes: Uint8List.fromList(utf8.encode(jsonEncode(payload))),
     );
+    await audit('filePickerClosed');
     if (path == null) return;
     await store.log('camera', '保存真机样本 $name（${roi.device}，模型原文 "$text"）', id);
     if (mounted) notice(context, '已保存真机样本');
@@ -1779,6 +1860,149 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
     },
   );
 
+  Future<void> inspectGap(DataRowMap record) async {
+    final device = record['device'];
+    final slot = (record['scheduled'] ?? record['timestamp']) as int;
+    final reviews = {
+      for (final r in trend)
+        if (r['device'] == device &&
+            r['status'] == 'review' &&
+            r['value'] == null)
+          (r['scheduled'] ?? r['timestamp']) as int: r,
+    };
+    var first = slot, last = slot;
+    while (reviews.containsKey(first - config.period)) {
+      first -= config.period;
+    }
+    while (reviews.containsKey(last + config.period)) {
+      last += config.period;
+    }
+    final key = fieldEvidenceKey;
+    final root = key == null
+        ? null
+        : await NativeSource.channel.invokeMethod<String>('evidenceDir', key);
+    var selectedSlot = slot;
+    Future<Map?> load(int at) async {
+      for (final log in await store.slotEvidence(id, at)) {
+        final item = jsonDecode(log['content'] as String) as Map;
+        if (item['device'] == device) return item;
+      }
+      return null;
+    }
+
+    var evidence = load(slot);
+    if (!mounted) return;
+    final chosen = await showDialog<DataRowMap>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) {
+          final row = reviews[selectedSlot] ?? record;
+          return AlertDialog(
+            title: Text('$device · 待核验缺口'),
+            content: SizedBox(
+              width: 560,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '当前窗口：${dateLabel(first)} ～ ${dateLabel(last)}（${(last - first + config.period) / 1000} 秒）',
+                    ),
+                    Row(
+                      children: [
+                        IconButton(
+                          tooltip: '上一采样点',
+                          onPressed: selectedSlot == first
+                              ? null
+                              : () => setDialogState(() {
+                                  selectedSlot -= config.period;
+                                  evidence = load(selectedSlot);
+                                }),
+                          icon: const Icon(Icons.chevron_left),
+                        ),
+                        Expanded(child: Text(dateLabel(selectedSlot))),
+                        IconButton(
+                          tooltip: '下一采样点',
+                          onPressed: selectedSlot == last
+                              ? null
+                              : () => setDialogState(() {
+                                  selectedSlot += config.period;
+                                  evidence = load(selectedSlot);
+                                }),
+                          icon: const Icon(Icons.chevron_right),
+                        ),
+                      ],
+                    ),
+                    Text('原始文本：${row['raw_text'] ?? '无'}（未作为正式读数）'),
+                    FutureBuilder<Map?>(
+                      future: evidence,
+                      builder: (context, snapshot) {
+                        if (snapshot.connectionState != ConnectionState.done) {
+                          return const LinearProgressIndicator();
+                        }
+                        final data = snapshot.data;
+                        if (data == null) {
+                          return const Text('无逐帧证据索引（本批未开启证据或为旧版数据）');
+                        }
+                        final diagnostics = data['diagnostics'] as Map?;
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if (data['error'] != null) Text('${data['error']}'),
+                            for (final c
+                                in diagnostics?['candidates'] as List? ??
+                                    const []) ...[
+                              Text(
+                                '候选 ${c['index']} · ${c['text']} · 置信度 ${c['confidence']} · ${c['stage'] ?? ''}',
+                              ),
+                              if (c['imageMissingReason'] != null)
+                                Text('${c['imageMissingReason']}'),
+                              for (final (field, label) in [
+                                ('outerImage', '原始外框'),
+                                ('rectifiedImage', '矫正后数字行'),
+                                ('modelImage', '实际推理输入'),
+                              ])
+                                if (root != null &&
+                                    c[field] is String &&
+                                    RegExp(
+                                      r'^frames/\d+/roi-\d+/frame-\d+-(outer|rectified|model)\.png$',
+                                    ).hasMatch(c[field] as String)) ...[
+                                  Text(label),
+                                  Image.file(
+                                    File('$root/${c[field]}'),
+                                    height: 96,
+                                    fit: BoxFit.contain,
+                                    errorBuilder: (context, error, stack) =>
+                                        const Text('证据图片缺失或尚未落盘'),
+                                  ),
+                                ],
+                            ],
+                          ],
+                        );
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('关闭'),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(context, row),
+                child: const Text('人工核验回填'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    if (chosen != null && mounted) await editRecord(chosen);
+  }
+
   Widget trendPlot({bool fullscreen = false}) => RepaintBoundary(
     child: TrendChart(
       data: trend,
@@ -1789,7 +2013,9 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
       plotHeight: MediaQuery.orientationOf(context) == Orientation.landscape
           ? 180
           : 220,
-      onRow: (row) => run(() => editRecord(row)),
+      period: config.period,
+      onRow: (row) =>
+          run(() => row['value'] == null ? inspectGap(row) : editRecord(row)),
     ),
   );
 

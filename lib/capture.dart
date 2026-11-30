@@ -195,7 +195,10 @@ class NativeSource implements CaptureSource {
 
   Future<Map<String, Object?>> qualitySample(Roi roi) async {
     final sample = await channel
-        .invokeMapMethod<String, Object?>('qualitySample', roi.toJson())
+        .invokeMapMethod<String, Object?>('qualitySample', {
+          ...roi.toJson(),
+          'sessionId': _sessionId,
+        })
         .timeout(const Duration(seconds: 8));
     if (sample == null) throw StateError('没有可用实拍样本');
     return sample;

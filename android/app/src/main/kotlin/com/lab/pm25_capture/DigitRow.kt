@@ -31,8 +31,15 @@ internal object DigitRow {
     fun locate(w: Int, h: Int, rgb: IntArray): Hit? {
         if (w < 24 || h < 14) return null
         var best: Hit? = null
-        for (threshold in intArrayOf(240, 200, 155)) {
-            val mask=rgbMask(w,h,rgb,threshold)
+        val levels=IntArray(256)
+        for (p in rgb) {
+            val r=p shr 16 and 255; val g=p shr 8 and 255; val b=p and 255
+            if(g<=max(r,b)+30) levels[min(r,b)]++
+        }
+        var count=0
+        val high=levels.indices.reversed().first { count+=levels[it]; count>=max(1,w*h/40) }
+        for (threshold in intArrayOf(240, 200, 155, -(high*.72).toInt().coerceAtLeast(55), -(high*.82).toInt().coerceAtLeast(55), -(high*.92).toInt().coerceAtLeast(55), -(high*.62).toInt().coerceAtLeast(50)).distinct()) {
+            val mask=if (threshold>0) rgbMask(w,h,rgb,threshold) else BooleanArray(w*h) { i -> val p=rgb[i]; val r=p shr 16 and 255; val g=p shr 8 and 255; val b=p and 255; min(r,b)>=-threshold && g<=max(r,b)+30 }
             // A bottom rule spans several cells in one row; exclude it before grouping.
             for (y in 0 until h) {
                 var run=0
@@ -43,11 +50,11 @@ internal object DigitRow {
             }
             val vertical=IntArray(h) { y -> (0 until w).count { x -> mask[y*w+x] &&
                 ((y>=2 && mask[(y-2)*w+x]) || (y+2<h && mask[(y+2)*w+x])) } }
-            for (band in runs(h,max(2,h/53)) { vertical[it] >= max(2,w/36) }) {
+            for (band in runs(h,if(h<75) 1 else max(2,h/53)) { vertical[it] >= max(2,w/36) }) {
                 val th=band.last-band.first+1
-                if (th < max(12,h/9)) continue
+                if (th < max(9,h/9)) continue
                 val cols=IntArray(w) { x -> band.count { y -> mask[y*w+x] } }
-                val groups=runs(w,max(1,(th*.10).roundToInt())) { cols[it] >= max(2,th/26) }
+                val groups=runs(w,if (th<24) 0 else max(1,(th*.10).roundToInt())) { cols[it] >= max(2,th/26) }
                     .mapNotNull { xs ->
                         val ys=band.filter { y -> xs.any { x -> mask[y*w+x] } }
                         if (ys.isEmpty()) null else Box(xs.first,ys.first(),xs.last+1,ys.last()+1)
@@ -62,7 +69,8 @@ internal object DigitRow {
                     val height=bottom-top
                     val box=Box(max(0,min(a.l,a.r-(height*.60).roundToInt())-max(2,(height*.07).roundToInt())),max(0,top-max(1,height/22)),
                         min(w,c.r+max(2,height/17)),min(h,bottom+max(1,height/22)))
-                    val score=height.toDouble()/h + .25*(1-abs(mid.r-a.r-pitch)/pitch)
+                    val spread=cells.maxOf { it.t }-top + bottom-cells.minOf { it.b }
+                    val score=.35*(c.r-a.l)/h + height.toDouble()/h + .25*(1-abs(mid.r-a.r-pitch)/pitch) - .60*spread/th
                     val old=best
                     if (old == null || score>old.score) best=Hit(box,cells.toList(),score)
                 }

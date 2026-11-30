@@ -213,17 +213,12 @@ class Store extends GeneratedDatabase {
       ),
   ];
   Future<List<DataRowMap>> trend(String id, int start, int end) => query(
-    '''WITH sampled AS (
-       SELECT *, CAST((timestamp-?)/? AS INTEGER) bucket FROM records WHERE batch=? AND timestamp BETWEEN ? AND ?
-    ), ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY device,bucket ORDER BY timestamp DESC,id DESC) n FROM sampled)
-    SELECT * FROM ranked WHERE n=1 ORDER BY timestamp,id''',
-    [
-      Variable(start),
-      Variable((end - start) ~/ 300 + 1),
-      Variable(id),
-      Variable(start),
-      Variable(end),
-    ],
+    'SELECT * FROM records WHERE batch=? AND timestamp BETWEEN ? AND ? ORDER BY timestamp,id',
+    [Variable(id), Variable(start), Variable(end)],
+  );
+  Future<List<DataRowMap>> slotEvidence(String id, int slot) => query(
+    r"SELECT content FROM logs WHERE batch=? AND type='evidence' AND json_extract(content, '$.scheduledAtMs')=?",
+    [Variable(id), Variable(slot)],
   );
   Future<void> correct(
     int rowId,
@@ -234,11 +229,27 @@ class Store extends GeneratedDatabase {
     if (value != null && (!value.isFinite || value < 0)) {
       throw ArgumentError('数值无效');
     }
+    final before = (await query(
+      'SELECT value, remark, scheduled, device FROM records WHERE batch=? AND id=?',
+      [Variable(id), Variable(rowId)],
+    )).single;
     await customStatement(
       'UPDATE records SET remark=?, value=COALESCE(?,value), manual=CASE WHEN ? IS NULL THEN manual ELSE 1 END WHERE id=? AND batch=?',
       [remark, value, value, rowId, id],
     );
-    await log('action', '${value == null ? '修改备注' : '人工修正'} #$rowId', id);
+    await log(
+      'revision',
+      jsonEncode({
+        'recordId': rowId,
+        'scheduledAtMs': before['scheduled'],
+        'device': before['device'],
+        'previousValue': before['value'],
+        'value': value ?? before['value'],
+        'previousRemark': before['remark'],
+        'remark': remark,
+      }),
+      id,
+    );
   });
   static String encodeRois(List<Roi> rois) =>
       jsonEncode(rois.map((r) => r.toJson()).toList());

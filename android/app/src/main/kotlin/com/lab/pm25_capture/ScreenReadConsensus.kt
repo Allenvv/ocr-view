@@ -1,6 +1,6 @@
 package com.lab.pm25_capture
 
-internal const val SCREEN_PIPELINE = "roi-digit-row-v2"
+internal const val SCREEN_PIPELINE = "roi-digit-row-v3"
 
 /** Vote on complete strings from independent frames, never on individual digits. */
 internal object ScreenReadConsensus {

@@ -2,10 +2,6 @@ package com.lab.pm25_capture
 
 import kotlin.math.*
 
-internal data class ScreenPixels(val w: Int,val h: Int,val rgb: IntArray) {
-    fun locate() = DigitRow.locate(w,h,rgb)
-}
-
 internal fun LumaFrame.screenPixels(roi: Map<*,*>, turns: Int, limit: Int, exact: Boolean = false): ScreenPixels {
     val l=(roi["l"] as Number).toDouble(); val t=(roi["t"] as Number).toDouble()
     val r=(roi["r"] as Number).toDouble(); val b=(roi["b"] as Number).toDouble()
@@ -21,13 +17,10 @@ internal fun LumaFrame.screenPixels(roi: Map<*,*>, turns: Int, limit: Int, exact
     })
 }
 
-internal fun innerRegion(outer: Map<*,*>,turns: Int,p: ScreenPixels,box: DigitRow.Box): Map<String,Any> {
-    val x1=box.l.toDouble()/p.w; val x2=box.r.toDouble()/p.w
-    val y1=box.t.toDouble()/p.h; val y2=box.b.toDouble()/p.h
-    val xs=listOf(inverseX(turns,x1,y1),inverseX(turns,x2,y2))
-    val ys=listOf(inverseY(turns,x1,y1),inverseY(turns,x2,y2))
+internal fun innerRegion(outer: Map<*,*>,turns: Int,quad:List<Pair<Double,Double>>): Map<String,Any> {
     val l=(outer["l"] as Number).toDouble(); val t=(outer["t"] as Number).toDouble()
     val r=(outer["r"] as Number).toDouble(); val b=(outer["b"] as Number).toDouble()
-    return mapOf("deviceId" to (outer["deviceId"] as String),"l" to l+(r-l)*xs.min(),"t" to t+(b-t)*ys.min(),
-        "r" to l+(r-l)*xs.max(),"b" to t+(b-t)*ys.max())
+    val vertices=quad.map { (u,v) -> listOf(l+(r-l)*inverseX(turns,u,v),t+(b-t)*inverseY(turns,u,v)) }
+    return mapOf("deviceId" to (outer["deviceId"] as String),"l" to vertices.minOf { it[0] },"t" to vertices.minOf { it[1] },
+        "r" to vertices.maxOf { it[0] },"b" to vertices.maxOf { it[1] },"quad" to vertices)
 }

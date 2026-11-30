@@ -577,18 +577,29 @@ class _RoiPaint extends CustomPainter {
     }
     if (draft != null) draw(draft!, true);
     for (final roi in innerRois) {
-      canvas.drawRect(
-        Rect.fromLTRB(
-          roi.l * size.width,
-          roi.t * size.height,
-          roi.r * size.width,
-          roi.b * size.height,
-        ),
-        Paint()
-          ..color = Colors.lightGreenAccent
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 2,
-      );
+      final paint = Paint()
+        ..color = Colors.lightGreenAccent
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2;
+      if (roi.quad.length == 4) {
+        canvas.drawPath(
+          Path()..addPolygon([
+            for (final (x, y) in roi.quad)
+              Offset(x * size.width, y * size.height),
+          ], true),
+          paint,
+        );
+      } else {
+        canvas.drawRect(
+          Rect.fromLTRB(
+            roi.l * size.width,
+            roi.t * size.height,
+            roi.r * size.width,
+            roi.b * size.height,
+          ),
+          paint,
+        );
+      }
     }
   }
 
@@ -607,7 +618,7 @@ class _RoiPaint extends CustomPainter {
 class TrendChart extends StatelessWidget {
   final List<DataRowMap> data;
   final List<String> devices;
-  final int from, to;
+  final int from, to, period;
   final ValueChanged<DataRowMap> onRow;
   final bool expand;
   final double plotHeight;
@@ -618,12 +629,13 @@ class TrendChart extends StatelessWidget {
     required this.from,
     required this.to,
     required this.onRow,
+    required this.period,
     this.expand = false,
     this.plotHeight = 220,
   });
   @override
   Widget build(BuildContext context) {
-    final hasValues = data.any((row) => row['value'] is num);
+    final hasValues = data.isNotEmpty;
     final plot = hasValues
         ? LayoutBuilder(
             builder: (context, box) {
@@ -632,6 +644,7 @@ class TrendChart extends StatelessWidget {
                 devices,
                 from,
                 to,
+                period,
                 Theme.of(context).textTheme.bodySmall?.fontFamily,
               );
               return GestureDetector(
@@ -642,7 +655,9 @@ class TrendChart extends StatelessWidget {
                   DataRowMap? pick;
                   var distance = 22.0;
                   for (final row in data) {
-                    if (row['value'] == null) continue;
+                    if (row['value'] == null && row['status'] != 'review') {
+                      continue;
+                    }
                     final d =
                         (painter.point(row, size) - e.localPosition).distance;
                     if (d < distance) {
@@ -716,20 +731,29 @@ class TrendChart extends StatelessWidget {
 class _TrendPainter extends CustomPainter {
   final List<DataRowMap> data;
   final List<String> devices;
-  final int from, to;
+  final int from, to, period;
   late final double maxY = data.fold<double>(10, (m, r) {
     final v = (r['value'] as num?)?.toDouble() ?? 0;
     return v > m ? v : m;
   });
   late final double axisMax = ((maxY / 4 / 5).ceil() * 20).toDouble();
   final String? fontFamily;
-  _TrendPainter(this.data, this.devices, this.from, this.to, this.fontFamily);
+  _TrendPainter(
+    this.data,
+    this.devices,
+    this.from,
+    this.to,
+    this.period,
+    this.fontFamily,
+  );
   Offset point(DataRowMap r, Size s) => Offset(
     44 +
         ((r['timestamp'] as int) - from) /
             (to - from).clamp(1, 1 << 62) *
             (s.width - 54),
-    12 + (1 - (r['value'] as num) / axisMax) * (s.height - 39),
+    r['value'] == null
+        ? s.height - 30 - devices.indexOf(r['device'] as String) * 3
+        : 12 + (1 - (r['value'] as num) / axisMax) * (s.height - 39),
   );
   @override
   void paint(Canvas canvas, Size s) {
@@ -785,16 +809,33 @@ class _TrendPainter extends CustomPainter {
         ..color = LabStyle.chartSeries[i % LabStyle.chartSeries.length]
         ..strokeWidth = 2.25
         ..strokeCap = StrokeCap.round;
-      Offset? last;
+      Offset? last, previousGap;
+      int? lastSlot, previousGapSlot;
       for (final row in byDevice[devices[i]] ?? const <DataRowMap>[]) {
+        final slot = (row['scheduled'] ?? row['timestamp']) as int;
         if (row['value'] == null) {
           last = null;
+          if (row['status'] == 'review') {
+            final gap = point(row, s);
+            if (previousGap != null && slot - previousGapSlot! == period) {
+              canvas.drawLine(previousGap, gap, line);
+            }
+            canvas.drawCircle(gap, 2, line);
+            previousGap = gap;
+            previousGapSlot = slot;
+          } else {
+            previousGap = null;
+          }
           continue;
         }
+        previousGap = null;
         final current = point(row, s);
-        if (last != null) canvas.drawLine(last, current, line);
+        if (last != null && slot - lastSlot! == period) {
+          canvas.drawLine(last, current, line);
+        }
         canvas.drawCircle(current, row['manual'] == 1 ? 3 : 1.5, line);
         last = current;
+        lastSlot = slot;
       }
     }
     canvas.restore();
@@ -806,5 +847,6 @@ class _TrendPainter extends CustomPainter {
       old.devices != devices ||
       old.from != from ||
       old.to != to ||
+      old.period != period ||
       old.fontFamily != fontFamily;
 }
