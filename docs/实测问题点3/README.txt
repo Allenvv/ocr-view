@@ -1,1 +1,0 @@
-Join by batch + scheduledAtMs + device + candidate index. scheduled.csv is authoritative for final admission: a candidate can have been selected on-device for a later dropped round. image-index.jsonl resolves PNG paths or missing reasons after the writer drains. Model PNG shows the exact resized/padded tensor in RGB for viewing.
