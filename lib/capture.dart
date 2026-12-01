@@ -130,6 +130,9 @@ class NativeSource implements CaptureSource {
   Future<CameraState> exposure(int index) =>
       _call('exposure', {'index': index});
 
+  Future<CameraState> antiBanding(int mode) =>
+      _call('antiBanding', {'mode': mode});
+
   String? evidenceKey;
   int? scheduledAt;
   List<Roi> innerRois = const [];

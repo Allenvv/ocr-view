@@ -64,6 +64,14 @@ fun main(args: Array<String>) {
         val fit=checkNotNull(RowPose.locate(rotated)) { "tilted genuine 07x at $angle" }
         check(kotlin.math.abs(fit.pose.angle+angle)<=8)
     }
+    val complete=ScreenPixels(w,h,pixels)
+    val twoDigits=ScreenPixels(w,h,IntArray(w*h) { i -> if(i%w<52) 0 else pixels[i] })
+    check(RowPose.confirm(listOf(complete))==null)
+    check(RowPose.confirm(listOf(twoDigits,complete,twoDigits))==null)
+    val rowLock=checkNotNull(RowPose.confirm(listOf(twoDigits,complete,ScreenPixels(w,h,pixels.copyOf()))))
+    check(rowLock.observe(rowLock.pose.rectify(twoDigits))==null)
+    check(rowLock.observe(rowLock.pose.rectify(complete))!=null)
+    check(rowLock.pose.quad(rowLock.box,complete).all { (x,y)-> x in 0.0..1.0 && y in 0.0..1.0 })
     val trapezoid=DigitRow.Hit(DigitRow.Box(8,17,112,86),listOf(DigitRow.Box(10,18,38,83),DigitRow.Box(48,21,76,79),DigitRow.Box(84,24,110,75)),1.0)
     val pose=RowPose(0).refine(trapezoid,trapezoid.copy())
     check(pose.kind=="perspective")

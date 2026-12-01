@@ -1051,7 +1051,8 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
                     ? '已请求固定 30 FPS，等待相机确认'
                     : '设备未提供固定 30 FPS；显示实测帧率',
               ),
-            if (camera?.data['antiBanding'] == 3) const Text('防闪烁：自动（相机回报）'),
+            if (camera?.data['antiBanding'] case final int mode)
+              Text('防条带：${antiBandingName(mode)}（相机回报）'),
             const SizedBox(height: 12),
             if (startBlockers.isEmpty)
               const Text('已就绪，可以开始。')
@@ -1542,6 +1543,64 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
     );
   }
 
+  String antiBandingName(int mode) => switch (mode) {
+    0 => '关闭',
+    1 => '50 Hz',
+    2 => '60 Hz',
+    3 => '自动',
+    _ => '未知',
+  };
+
+  Widget antiBandingSelector() {
+    final modes =
+        (camera?.data['antiBandingModes'] as List?)
+            ?.whereType<int>()
+            .toSet()
+            .toList() ??
+        const <int>[];
+    if (modes.isEmpty) return const SizedBox.shrink();
+    final requested = camera?.data['requestedAntiBanding'] as int?;
+    final actual = camera?.data['antiBanding'] as int?;
+    final selected = modes.contains(requested)
+        ? requested
+        : (modes.contains(actual) ? actual : null);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Text('防条带', style: TextStyle(fontSize: 11)),
+        DropdownButton<int>(
+          isDense: true,
+          value: selected,
+          hint: const Text('相机默认'),
+          items: [
+            for (final mode in modes)
+              DropdownMenuItem(value: mode, child: Text(antiBandingName(mode))),
+          ],
+          onChanged:
+              busy || sendingExposure || sendingZoom || source is! NativeSource
+              ? null
+              : (mode) async {
+                  final input = source;
+                  if (mode == null || input is! NativeSource) return;
+                  setState(() => sendingExposure = true);
+                  try {
+                    final state = await input.antiBanding(mode);
+                    if (mounted && identical(source, input)) {
+                      setState(() => camera = state);
+                    }
+                  } catch (e) {
+                    if (mounted && identical(source, input)) {
+                      notice(context, '防条带调整失败：$e');
+                    }
+                  } finally {
+                    if (mounted) setState(() => sendingExposure = false);
+                  }
+                },
+        ),
+      ],
+    );
+  }
+
   Widget exposureSlider() {
     final min = camera?.data['exposureMin'] as int?;
     final max = camera?.data['exposureMax'] as int?;
@@ -1570,7 +1629,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
                 label: label,
                 semanticFormatterCallback: (v) =>
                     '${(v * step).toStringAsFixed(2)} EV',
-                onChanged: busy
+                onChanged: busy || (sendingExposure && wantedExposure == null)
                     ? null
                     : (v) => unawaited(changeExposure(v.round())),
               ),
@@ -1755,6 +1814,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
                               style: const TextStyle(fontSize: 11),
                             ),
                           const SizedBox(height: 6),
+                          antiBandingSelector(),
                           exposureSlider(),
                         ],
                       ),

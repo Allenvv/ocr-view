@@ -87,11 +87,99 @@ internal class RowPose private constructor(val angle: Int, private val warp: Per
             it.digits.zip(expected.digits).all { (a,b) -> abs(a.r-b.r)<=max(2.0,expected.box.h*.12) }
         } ?: expected
     }
+    // Compare the fitted edges in unwarped ROI coordinates. Right edges are
+    // stable even when a full-width digit changes to a narrow seven-segment 1.
+    private fun agrees(a: DigitRow.Hit,b: DigitRow.Hit,p: ScreenPixels): Boolean {
+        if (!DigitRow.consistent(a.box,b.box)) return false
+        val tolerance=max(2.0,max(a.box.h,b.box.h)*.16)
+        return quad(a.box,p).zip(quad(b.box,p)).all { (u,v) ->
+            hypot((u.first-v.first)*p.w,(u.second-v.second)*p.h)<=tolerance*1.4
+        } && a.digits.zip(b.digits).all { (u,v) ->
+            abs(u.r-v.r)<=tolerance && abs(u.t-v.t)<=tolerance && abs(u.b-v.b)<=tolerance
+        }
+    }
+
+    data class Lock(val pose:RowPose,val box:DigitRow.Box,val anchor:DigitRow.Hit) {
+        fun observe(straight:ScreenPixels):DigitRow.Hit? {
+            val margin=max(2,box.h/5)
+            val window=DigitRow.Box(max(0,box.l-margin),max(0,box.t-margin),
+                min(straight.w,box.r+margin),min(straight.h,box.b+margin))
+            val local=straight.crop(window).locate()
+            fun global(b:DigitRow.Box)=DigitRow.Box(b.l+window.l,b.t+window.t,b.r+window.l,b.b+window.t)
+            val hit=local?.let { it.copy(box=global(it.box),digits=it.digits.map(::global)) }
+            // Brightness and the displayed value change the thresholded glyph
+            // extents. Keep the cached crop fixed, but tolerate small changes
+            // in the measured ink as long as all three slots have margins.
+            fun fits(row:DigitRow.Hit):Boolean = containsStrokes(box,row) &&
+                row.digits.zip(anchor.digits).all { (seen,expected) ->
+                    val tolerance=max(2.0,expected.h*.24)
+                    abs(seen.r-expected.r)<=tolerance && abs(seen.t-expected.t)<=tolerance &&
+                        abs(seen.b-expected.b)<=tolerance
+                }
+            return hit?.takeIf(::fits) ?: straight.locate()?.takeIf(::fits)
+        }
+    }
+
+    private fun lockFrom(a:DigitRow.Hit,b:DigitRow.Hit,p:ScreenPixels):Lock? {
+        if (!agrees(a,b,p)) return null
+        val margin=max(1,max(a.box.h,b.box.h)/10)
+        val union=DigitRow.Box(min(a.box.l,b.box.l),min(a.box.t,b.box.t),max(a.box.r,b.box.r),max(a.box.b,b.box.b))
+        for (pad in margin downTo 0) {
+            val box=DigitRow.Box(union.l-pad,union.t-pad,union.r+pad,union.b+pad)
+            if(box.l<0 || box.t<0 || box.r>p.w || box.b>p.h) continue
+            if(quad(box,p).any { (x,y)-> x !in 0.0..1.0 || y !in 0.0..1.0 }) continue
+            if(containsStrokes(box,a) && containsStrokes(box,b)) return Lock(this,box,a)
+        }
+        return null
+    }
+
     companion object {
+        private val probeAngles=listOf(0,-8,8,-16,16,-24,24,-32,32)
+        val angles=listOf(0,-8,8,-16,16,-20,20,-12,12,-24,24,-4,4,-32,32)
+
+        private fun containsStrokes(box:DigitRow.Box,hit:DigitRow.Hit): Boolean =
+            hit.digits.size==3 && hit.digits.all { it.l>box.l && it.t>box.t && it.r<box.r && it.b<box.b }
+
+        /** Each angle must explain three visible glyphs in two distinct input frames. */
+        fun confirm(images:List<ScreenPixels>, order:List<Int> = angles, withinBudget:()->Boolean = { true }):Lock? {
+            var best:Lock?=null
+            var quality=Double.NEGATIVE_INFINITY
+            for(angle in order) {
+                if(!withinBudget()) break
+                val pose=RowPose(angle)
+                val observations=mutableListOf<Pair<ScreenPixels,DigitRow.Hit>>()
+                for(source in images) {
+                    if(!withinBudget()) break
+                    val p=pose.rectify(source)
+                    val hit=p.locate() ?: continue
+                    for((prev,a) in observations) {
+                        val base=pose.lockFrom(a,hit,p) ?: continue
+                        // Prefer fits that straighten the entire row, rather than angle choices
+                        // that happen to align three bright fragments or a nearby legend.
+                        fun spread(x:DigitRow.Hit) = (x.digits.maxOf { it.t }-x.digits.minOf { it.t }+
+                            x.digits.maxOf { it.b }-x.digits.minOf { it.b }).toDouble()/x.box.h
+                        val score=(a.score+hit.score)/2 - (spread(a)+spread(hit))*.46-abs(angle)*.001
+                        if(score<=quality) continue
+                        val refined=pose.refine(a,hit)
+                        val improved=if(refined!==pose && withinBudget()) {
+                            val first=refined.rectify(prev)
+                            val second=refined.rectify(source)
+                            val u=first.locate(); val v=second.locate()
+                            if(u!=null && v!=null && DigitRow.consistent(a.box,u.box)) refined.lockFrom(u,v,first) else null
+                        } else null
+                        best=improved ?: base
+                        quality=score
+                    }
+                    observations.add(source to hit)
+                }
+            }
+            return best
+        }
+
         fun locate(p:ScreenPixels, withinBudget: () -> Boolean = { true }): Fit? {
             var best:Fit?=null
             var bestScore=Double.NEGATIVE_INFINITY
-            for (angle in listOf(0,-8,8,-16,16,-24,24,-32,32)) {
+            for (angle in probeAngles) {
                 if (!withinBudget()) break
                 val pose=RowPose(angle)
                 val image=pose.rectify(p)

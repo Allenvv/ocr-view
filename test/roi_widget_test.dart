@@ -4,6 +4,42 @@ import 'package:pm25_capture/domain.dart';
 import 'package:pm25_capture/visuals.dart';
 
 void main() {
+  test('neighbor labels do not move ROIs or overlap in either orientation', () {
+    for (final size in [const Size(180, 320), const Size(320, 180)]) {
+      final rois = [
+        Rect.fromLTWH(size.width * .45, size.height * .45, 21, 24),
+        Rect.fromLTWH(size.width * .45 + 21, size.height * .45, 21, 24),
+      ];
+      final label = size.width < size.height
+          ? const Size(58, 20)
+          : const Size(20, 58);
+      final layout = layoutRoiLabels(size, rois, [label, label]);
+      expect(layout.first.overlaps(layout.last), isFalse);
+      for (final rect in layout) {
+        expect((Offset.zero & size).intersect(rect), rect);
+        expect(rois.any(rect.overlaps), isFalse);
+      }
+    }
+  });
+
+  test('crowded labels fall back to a bounded side rail', () {
+    const viewport = Size(130, 90);
+    final rois = List.generate(
+      4,
+      (i) => Rect.fromLTWH(8, 10.0 + 12 * i, 119, 35),
+    );
+    final layout = layoutRoiLabels(
+      viewport,
+      rois,
+      List.filled(4, const Size(45, 20)),
+    );
+    for (var i = 0; i < layout.length; i++) {
+      expect(layout[i].left, 0);
+      expect((Offset.zero & viewport).intersect(layout[i]), layout[i]);
+      expect(layout.take(i).any(layout[i].overlaps), isFalse);
+    }
+  });
+
   for (final turns in [0, 1, 2, 3]) {
     testWidgets(
       'draw, move and resize map to the same viewport at $turns turns',

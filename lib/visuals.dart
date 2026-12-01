@@ -496,6 +496,64 @@ class _DemoPreview extends CustomPainter {
       oldDelegate.fontFamily != fontFamily;
 }
 
+/// Place the complete set in preview coordinates, after measuring each label.
+@visibleForTesting
+List<Rect> layoutRoiLabels(Size viewport, List<Rect> rois, List<Size> labels) {
+  const gap = 4.0;
+  final bounds = Offset.zero & viewport;
+  final placed = <Rect>[];
+  for (var i = 0; i < rois.length; i++) {
+    final roi = rois[i];
+    final Size(width: w, height: h) = labels[i];
+    final x = (roi.center.dx - w / 2).clamp(0.0, viewport.width - w);
+    final y = (roi.center.dy - h / 2).clamp(0.0, viewport.height - h);
+    final options = [
+      Rect.fromLTWH(x, roi.top - h - gap, w, h),
+      Rect.fromLTWH(x, roi.bottom + gap, w, h),
+      Rect.fromLTWH(roi.right + gap, y, w, h),
+      Rect.fromLTWH(roi.left - w - gap, y, w, h),
+    ];
+    final fit = options.where(
+      (candidate) =>
+          candidate.left >= 0 &&
+          candidate.top >= 0 &&
+          candidate.right <= bounds.right &&
+          candidate.bottom <= bounds.bottom &&
+          !rois.any(candidate.overlaps) &&
+          !placed.any((other) => candidate.overlaps(other.inflate(2))),
+    );
+    if (fit.isEmpty) break;
+    placed.add(fit.first);
+  }
+  if (placed.length == rois.length) return placed;
+
+  // No local layout: use the less occupied edge and sort by the anchors' Y
+  // positions so the leader lines stay distinguishable.
+  final order = List<int>.generate(rois.length, (i) => i)
+    ..sort((a, b) => rois[a].center.dy.compareTo(rois[b].center.dy));
+  final left =
+      rois.fold(0.0, (sum, roi) => sum + roi.center.dx) >=
+      viewport.width * rois.length / 2;
+  final rail = List<Rect>.filled(rois.length, Rect.zero);
+  final heights = labels.fold(0.0, (sum, label) => sum + label.height);
+  final spacing = ((viewport.height - heights) / (labels.length + 1)).clamp(
+    0.0,
+    gap,
+  );
+  var y = spacing;
+  for (final i in order) {
+    final label = labels[i];
+    rail[i] = Rect.fromLTWH(
+      left ? 0 : viewport.width - label.width,
+      y,
+      label.width,
+      label.height,
+    );
+    y += label.height + spacing;
+  }
+  return rail;
+}
+
 class _RoiPaint extends CustomPainter {
   final List<Roi> list, innerRois;
   final int selected;
@@ -516,6 +574,7 @@ class _RoiPaint extends CustomPainter {
   );
   @override
   void paint(Canvas canvas, Size size) {
+    final labels = <(Roi, Rect, Color)>[];
     void draw(Roi roi, bool active) {
       final rect = Rect.fromLTRB(
         roi.l * size.width,
@@ -542,34 +601,7 @@ class _RoiPaint extends CustomPainter {
           canvas.drawCircle(v, 4, Paint()..color = color);
         }
       }
-      if (hideLabels) return;
-      final tp = TextPainter(
-        text: TextSpan(
-          text: roi.device,
-          style: TextStyle(
-            color: Colors.white,
-            backgroundColor: color,
-            fontSize: 12,
-            fontFamily: fontFamily,
-          ),
-        ),
-        textDirection: TextDirection.ltr,
-      )..layout(maxWidth: (size.width - rect.left).clamp(0, size.width));
-      // Rotate the guide in place, not the sensor-space crop. Choose the
-      // corner that keeps the label inside the selected region after rotation.
-      final turn = guideTurns % 4;
-      final pivot = [
-        rect.topLeft,
-        rect.topRight,
-        rect.bottomRight,
-        rect.bottomLeft,
-      ][turn];
-      canvas.save();
-      canvas.translate(pivot.dx, pivot.dy);
-      canvas.rotate(turn * math.pi / 2);
-      tp.paint(canvas, const Offset(3, 3));
-      canvas.restore();
-      tp.dispose();
+      if (!hideLabels) labels.add((roi, rect, color));
     }
 
     for (var i = 0; i < list.length; i++) {
@@ -601,6 +633,78 @@ class _RoiPaint extends CustomPainter {
         );
       }
     }
+    if (labels.isEmpty || size.isEmpty) return;
+    final turn = guideTurns % 4;
+    // Fit even the side rail in cramped previews, without moving any ROI.
+    final available = Size(size.width, size.height / labels.length);
+    final limit = turn.isEven
+        ? available
+        : Size(available.height, available.width);
+    final scale = math.min(1.0, limit.height / 20);
+    final padding = 3 * scale;
+    final texts = [
+      for (final (roi, _, _) in labels)
+        TextPainter(
+          text: TextSpan(
+            text: roi.device,
+            style: TextStyle(
+              color: Colors.white,
+              fontSize: 12 * scale,
+              fontFamily: fontFamily,
+            ),
+          ),
+          textDirection: TextDirection.ltr,
+          maxLines: 1,
+          ellipsis: '…',
+        )..layout(maxWidth: math.max(0, limit.width - 2 * padding)),
+    ];
+    final boxes = layoutRoiLabels(
+      size,
+      [for (final (_, rect, _) in labels) rect],
+      [
+        for (final tp in texts)
+          if (turn.isEven)
+            Size(
+              math.min(limit.width, tp.width + 2 * padding),
+              math.min(limit.height, tp.height + 2 * padding),
+            )
+          else
+            Size(
+              math.min(limit.height, tp.height + 2 * padding),
+              math.min(limit.width, tp.width + 2 * padding),
+            ),
+      ],
+    );
+    canvas.save();
+    canvas.clipRect(Offset.zero & size);
+    Offset near(Rect rect, Offset point) => Offset(
+      point.dx.clamp(rect.left, rect.right),
+      point.dy.clamp(rect.top, rect.bottom),
+    );
+    for (var i = 0; i < boxes.length; i++) {
+      final (_, roi, color) = labels[i];
+      final to = near(roi, boxes[i].center);
+      canvas.drawLine(
+        to,
+        near(boxes[i], to),
+        Paint()
+          ..color = color
+          ..strokeWidth = 1.5,
+      );
+    }
+    for (var i = 0; i < boxes.length; i++) {
+      final tp = texts[i];
+      final box = boxes[i];
+      canvas.drawRect(box, Paint()..color = labels[i].$3);
+      canvas.save();
+      canvas.clipRect(box);
+      canvas.translate(box.center.dx, box.center.dy);
+      canvas.rotate(turn * math.pi / 2);
+      tp.paint(canvas, Offset(-tp.width / 2, -tp.height / 2));
+      canvas.restore();
+      tp.dispose();
+    }
+    canvas.restore();
   }
 
   @override

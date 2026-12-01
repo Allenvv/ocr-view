@@ -51,10 +51,11 @@ class MainActivity : FlutterActivity() {
     private var pending: MethodChannel.Result? = null
     private val evidence by lazy { FieldEvidence(File(filesDir,"field-evidence")) }
     private var pendingZip: Pair<String, MethodChannel.Result>? = null
-    private data class RowLock(val outer:Map<*,*>, val inner:Map<String,Any>, val pose:RowPose, val box:DigitRow.Box)
+    private data class RowLock(val outer:Map<*,*>, val inner:Map<String,Any>, val lock:RowPose.Lock, var misses:Int=0)
     // Only modified by the OCR worker; session/pose/viewport isolate the cache.
     private var rowGeometry: List<Long> = emptyList()
     private val nextLocate = mutableMapOf<String,Long>()
+    private val searchOffset = mutableMapOf<String,Int>()
     private val rows = mutableMapOf<String,RowLock>()
 
     @Deprecated("Android document picker callback")
@@ -117,7 +118,7 @@ class MainActivity : FlutterActivity() {
     @Volatile private var zoomInFlight = false
     private var pose: Int? = null
     @Volatile private var poseEpoch = 0L
-    private var poseChangedNs = 0L
+    @Volatile private var poseChangedNs = 0L
     private val orientationListener by lazy {
         object : OrientationEventListener(this) {
             override fun onOrientationChanged(degrees: Int) {
@@ -161,6 +162,8 @@ class MainActivity : FlutterActivity() {
     private var adjustingCamera = false
     private var captureFrozen = false
     @Volatile private var antiBanding: Int? = null
+    private var antiBandingModes: List<Int> = emptyList()
+    private var requestedAntiBanding: Int? = null
     private var raster: PreviewRaster? = null
     private var analysisUseCase: ImageAnalysis? = null
     private var detail = "尚未打开后置相机"
@@ -233,6 +236,7 @@ class MainActivity : FlutterActivity() {
                 "zoom" -> zoomCamera(call.arguments as? Map<*, *>, result)
                 "focusAt" -> adjustCamera(call.arguments as? Map<*, *>, false, result)
                 "exposure" -> adjustCamera(call.arguments as? Map<*, *>, true, result)
+                "antiBanding" -> adjustCamera(call.arguments as? Map<*, *>, false, result, antiBandingOnly=true)
                 "tune" -> tune(call.arguments as? Map<*, *>, result)
                 "prepareRows" -> prepareRows(call.arguments as? Map<*,*>,result)
                 "evidenceDir" -> runCatching { evidence.directory(call.arguments as String).absolutePath }
@@ -299,6 +303,7 @@ class MainActivity : FlutterActivity() {
             "previewWidth" to frame?.let { if (swap) canonicalHeight else canonicalWidth },
             "previewHeight" to frame?.let { if (swap) canonicalWidth else canonicalHeight },
             "previewFps" to previewFps, "antiBanding" to antiBanding,
+            "antiBandingModes" to antiBandingModes, "requestedAntiBanding" to requestedAntiBanding,
             "fixed30Requested" to fixed30Requested, "fixed30Reported" to fixed30Reported,
             "lensId" to activeLens?.key,
             "viewportVersion" to poseEpoch, "displayTurns" to turns, "newFrameConfirmed" to (latest?.let(::confirmedFrame)==true),
@@ -380,10 +385,11 @@ class MainActivity : FlutterActivity() {
                 fixed30Requested = modes?.contains(fixed30) == true
                 if (fixed30Requested) interop.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fixed30)
                 val physicalConfirmed = java.util.concurrent.atomic.AtomicBoolean(target.physical == null)
-                if (controls.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)
-                        ?.contains(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO) == true) {
-                    interop.setCaptureRequestOption(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO)
-                }
+                val logicalModes=controls.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)
+                val physicalModes=streamCharacteristics?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)
+                antiBandingModes=logicalModes?.filter { mode -> physicalModes==null || mode in physicalModes }.orEmpty()
+                requestedAntiBanding=CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO.takeIf { it in antiBandingModes }
+                requestedAntiBanding?.let { interop.setCaptureRequestOption(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,it) }
                 interop.setSessionCaptureCallback(object : CameraCaptureSession.CaptureCallback() {
                     override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
                         if (generation != token) return
@@ -397,6 +403,8 @@ class MainActivity : FlutterActivity() {
                                 frameExposure[time] = mapOf(
                                     "exposureNs" to metadata.get(CaptureResult.SENSOR_EXPOSURE_TIME),
                                     "iso" to metadata.get(CaptureResult.SENSOR_SENSITIVITY),
+                                    "exposureIndex" to metadata.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION),
+                                    "requestedAntiBanding" to request.get(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE),
                                     "antiBanding" to metadata.get(CaptureResult.CONTROL_AE_ANTIBANDING_MODE))
                                 if (frameExposure.size > 45) frameExposure.remove(frameExposure.keys.first())
                             }
@@ -508,11 +516,11 @@ class MainActivity : FlutterActivity() {
             .apply { if (hold) disableAutoCancel() }.build()
     }
 
-    private fun adjustCamera(args: Map<*, *>?, exposureOnly: Boolean, result: MethodChannel.Result) {
+    private fun adjustCamera(args: Map<*, *>?, exposureOnly: Boolean, result: MethodChannel.Result, antiBandingOnly:Boolean=false) {
         val camera = boundCamera
         if (camera == null || !freshFrame()) { result.error("not_ready", "相机未就绪", null); return }
         if (captureFrozen || tuning) { result.error("busy", "采集或锁定期间不能调整相机", null); return }
-        if (adjustingCamera) { result.error("busy", "相机正在调整，请稍候", null); return }
+        if (adjustingCamera || zoomInFlight || probeRunning) { result.error("busy", "相机正在调整，请稍候", null); return }
         val token = generation
         val executor = ContextCompat.getMainExecutor(this)
         fun finish(message: String?) {
@@ -522,12 +530,15 @@ class MainActivity : FlutterActivity() {
         }
         try {
             val index = if (exposureOnly) (args?.get("index") as? Int) else null
-            val action = if (exposureOnly) null else meteringAction(
+            val mode = if (antiBandingOnly) (args?.get("mode") as? Int) else null
+            val action = if (exposureOnly || antiBandingOnly) null else meteringAction(
                 (args?.get("u") as Number).toDouble(), (args["v"] as Number).toDouble(), false)
             if (exposureOnly) {
                 val state = camera.cameraInfo.exposureState
                 require(state.isExposureCompensationSupported) { "此相机不支持曝光补偿" }
                 require(index != null && state.exposureCompensationRange.contains(index)) { "曝光档位越界" }
+            } else if (antiBandingOnly) {
+                require(mode in antiBandingModes) { "当前镜头不支持该防条带模式" }
             } else require(camera.cameraInfo.isFocusMeteringSupported(requireNotNull(action))) { "此相机不支持点按对焦" }
             val wasTuned = tuned
             tuned = false
@@ -537,6 +548,14 @@ class MainActivity : FlutterActivity() {
                 else if (exposureOnly) {
                     val future = camera.cameraControl.setExposureCompensationIndex(requireNotNull(index))
                     future.addListener({ finish(runCatching { future.get() }.exceptionOrNull()?.let { "曝光补偿未生效：${it.cause?.message ?: it.message}" }) }, executor)
+                } else if (antiBandingOnly) {
+                    val future=Camera2CameraControl.from(camera.cameraControl).addCaptureRequestOptions(
+                        CaptureRequestOptions.Builder().setCaptureRequestOption(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,requireNotNull(mode)).build())
+                    future.addListener({
+                        val error=runCatching { future.get() }.exceptionOrNull()
+                        if (token==generation && error==null) requestedAntiBanding=mode
+                        finish(error?.let { "防条带模式未应用：${it.cause?.message ?: it.message}" })
+                    },executor)
                 } else {
                     val future = camera.cameraControl.startFocusAndMetering(requireNotNull(action))
                     future.addListener({
@@ -745,7 +764,8 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun geometry(token:Int,epoch:Long,frame:LumaFrame,turns:Int) =
-        listOf(token.toLong(),epoch,frame.width.toLong(),frame.height.toLong(),frame.left.toLong(),frame.top.toLong(),turns.toLong())
+        listOf(token.toLong(),epoch,frame.width.toLong(),frame.height.toLong(),frame.left.toLong(),frame.top.toLong(),
+            frame.sourceWidth.toLong(),frame.sourceHeight.toLong(),frame.rotation.toLong(),turns.toLong())
 
     private fun locateRows(frames:List<LumaFrame>,rois:List<Map<*,*>>,turns:Int,deadline:Long) {
         if (frames.size<2) return
@@ -759,21 +779,15 @@ class MainActivity : FlutterActivity() {
             rows.remove(id)
             nextLocate[id]=now+900
             val images=frames.map { it.screenPixels(outer,turns,160) }
-            val fit=RowPose.locate(images.first()) { SystemClock.elapsedRealtime()<deadline } ?: continue
-            val verified=images.drop(1).firstNotNullOfOrNull { image ->
-                val other=fit.pose.rectify(image).locate()?.takeIf { DigitRow.consistent(fit.hit.box,it.box) }
-                other?.let { image to it }
-            } ?: continue
-            val refined=fit.pose.refine(fit.hit,verified.second)
-            val corrected=if(refined!==fit.pose) refined.rectify(images.first()).locate()?.takeIf { hit ->
-                val confirm=refined.rectify(verified.first).locate()
-                confirm!=null && DigitRow.consistent(hit.box,confirm.box) &&
-                    DigitRow.consistent(fit.hit.box,hit.box) &&
-                    refined.quad(hit.box,fit.image).all { (x,y) -> x in 0.0..1.0 && y in 0.0..1.0 }
-            } else null
-            val pose=if(corrected==null) fit.pose else refined
-            val box=corrected?.box ?: fit.hit.box
-            rows[id]=RowLock(outer,innerRegion(outer,turns,pose.quad(box,fit.image)),pose,box)
+            val offset=searchOffset[id] ?: 0
+            val angles=RowPose.angles.drop(offset)+RowPose.angles.take(offset)
+            val lock=RowPose.confirm(images,angles) { SystemClock.elapsedRealtime()<deadline }
+            if(lock==null) {
+                searchOffset[id]=(offset+2)%angles.size
+                continue
+            }
+            searchOffset.remove(id)
+            rows[id]=RowLock(outer,innerRegion(outer,turns,lock.pose.quad(lock.box,images.first())),lock)
         }
     }
 
@@ -782,14 +796,14 @@ class MainActivity : FlutterActivity() {
         val token=generation
         val epoch=poseEpoch
         val turns=currentDisplayTurns()
-        val barrier=poseChangedNs
+        val barrier=maxOf(poseChangedNs,zoomBarrierNs,SystemClock.elapsedRealtimeNanos())
         val rois=(args?.get("rois") as? List<*>)?.mapNotNull { it as? Map<*,*> }.orEmpty()
         if (first==null || args?.get("sessionId")!=token || !locked || probeRunning || rois.size !in 1..8) {
             result.error("prepare_unavailable","相机或锁定尚未就绪，无法定位数字行",null); return
         }
         probeRunning=true
         worker.execute {
-            rows.clear(); nextLocate.clear()
+            rows.clear(); nextLocate.clear(); searchOffset.clear()
             val key=geometry(token,epoch,first,turns)
             rowGeometry=key
             val frames=mutableListOf<LumaFrame>()
@@ -798,7 +812,7 @@ class MainActivity : FlutterActivity() {
                 val next=latest
                 if (next!=null && next.receivedNs>=barrier && (!next.realtimeSensor || next.sensorTimeNs>=barrier) &&
                     recentForOcr(next) && geometry(token,epoch,next,turns)==key &&
-                    (frames.isEmpty() || next.sensorTimeNs-frames.last().sensorTimeNs>=33_000_000L)) frames.add(next)
+                    (frames.isEmpty() || next.sensorTimeNs-frames.last().sensorTimeNs>=(if(frames.size==1) 23_000_000L else 42_000_000L))) frames.add(next)
                 else SystemClock.sleep(5)
             }
             locateRows(frames,rois,turns,SystemClock.elapsedRealtime()+1500)
@@ -828,8 +842,7 @@ class MainActivity : FlutterActivity() {
             result.error("invalid_sample", "ROI 或采样预算无效", null); return
         }
         if (probeRunning) { result.error("busy", "REC 正在运行", null); return }
-        if (zoomInFlight || !recentForOcr(frame) || frame.sensorTimeNs <= lastSampleSensorNs ||
-            frame.receivedNs < poseChangedNs || (frame.realtimeSensor && frame.sensorTimeNs < poseChangedNs)) {
+        if (!confirmedFrame(frame) || frame.sensorTimeNs <= lastSampleSensorNs) {
             result.error("stale_frame", "拒绝旧帧或重复帧", null); return
         }
         lastSampleSensorNs = frame.sensorTimeNs
@@ -843,23 +856,28 @@ class MainActivity : FlutterActivity() {
             val readings = mutableListOf<Map<String, Any>>()
             val validRois=rois.filterNotNull()
             val key=geometry(token,epoch,frame,turns)
-            if (rowGeometry!=key) { rows.clear(); nextLocate.clear(); rowGeometry=key }
+            if (rowGeometry!=key) { rows.clear(); nextLocate.clear(); searchOffset.clear(); rowGeometry=key }
             val screenOnly=validRois.all { it["screen3"] != false }
             val frames=mutableListOf(frame)
             val frameCutoff=minOf(deadline,SystemClock.elapsedRealtime()+if(screenOnly) 120 else 220)
-            for (gapMs in if(screenOnly) listOf(29L,37L) else listOf(47L,73L)) {
+            for (gapMs in if(screenOnly) listOf(23L,42L) else listOf(47L,73L)) {
                 val previous=frames.last()
                 var found:LumaFrame?=null
                 while (generation==token && poseEpoch==epoch && SystemClock.elapsedRealtime()<frameCutoff) {
                     val next=latest
                     if (next!=null && next.sensorTimeNs-previous.sensorTimeNs>=gapMs*1_000_000 &&
-                        next.sensorTimeNs-frame.sensorTimeNs<=250_000_000 && geometry(token,epoch,next,turns)==key && recentForOcr(next)) {
+                        next.sensorTimeNs-frame.sensorTimeNs<=250_000_000 && geometry(token,epoch,next,turns)==key && confirmedFrame(next)) {
                         found=next; break
                     }
                     SystemClock.sleep(4)
                 }
                 if(found==null) break
                 frames.add(found)
+            }
+            val current=validRois.associateBy { it["deviceId"] as String }
+            for (id in (rows.keys+nextLocate.keys).toSet()) if (id !in current ||
+                (rows[id]?.let { it.outer!=current[id] } == true)) {
+                rows.remove(id); nextLocate.remove(id); searchOffset.remove(id)
             }
             // On change or an unlocated ROI, retry only until the shared budget allows.
             locateRows(frames,validRois,turns,minOf(deadline,SystemClock.elapsedRealtime()+55))
@@ -877,6 +895,7 @@ class MainActivity : FlutterActivity() {
                 val inner=if(strict) row?.inner else region
                 val rectified=arrayOfNulls<ScreenPixels>(frames.size)
                 val sourceQuad=arrayOfNulls<Any>(frames.size)
+                val frameReject=arrayOfNulls<String>(frames.size)
                 val inputPng=arrayOfNulls<ScreenPixels>(frames.size)
                 val frameInfo=frames.map { diagnostics(it,turns,SystemClock.elapsedRealtimeNanos()) + ("frameAtMs" to it.timestamp) }
                 val candidate=MutableList<Map<String,Any>>(frames.size) { mapOf("text" to "", "confidence" to 0.0, "skipped" to true) }
@@ -886,26 +905,31 @@ class MainActivity : FlutterActivity() {
                 var finalText=""
                 var reason:String?=null
                 var held=false
-                if (inner==null) reason="未定位到完整三位数字行，将在后续新帧重试"
+                if (inner==null) reason="未在多个新帧确认完整三位数字行，将限频重试"
                 else if (workLeft<25) reason="本 ROI 采样预算不足，未执行推理"
                 else {
                     val shapes=if(strict && row!=null) frames.mapIndexed { index,source ->
-                        val straight=row.pose.rectify(source.screenPixels(region,turns,160))
-                        val hit=straight.locate()?.takeIf { DigitRow.consistent(row.box,it.box) }
-                        val box=hit?.box ?: row.box
-                        val p=straight.crop(box)
-                        sourceQuad[index]=innerRegion(region,turns,row.pose.quad(box,straight))["quad"]
+                        val lock=row.lock
+                        val straight=lock.pose.rectify(source.screenPixels(region,turns,160))
+                        val hit=lock.observe(straight)
+                        val p=straight.crop(lock.box)
+                        sourceQuad[index]=lock.pose.quad(lock.box,straight).let { innerRegion(region,turns,it)["quad"] }
                         rectified[index]=p
-                        hit?.let { p to (if(row.pose.angle==0) row.pose.cropHit(p,it,box) else row.pose.relativeHit(it,box)) }
+                        if(hit==null) frameReject[index]="locked_crop_incomplete_or_shifted"
+                        hit?.let { p to lock.pose.relativeHit(it,lock.box) }
                     } else emptyList()
-                    if (strict && shapes.all { it==null }) {
-                        val due=nextLocate[id] ?: 0L
-                        if (SystemClock.elapsedRealtime()>=due) rows.remove(id)
+                    if (strict && row!=null) {
+                        row.misses=if(shapes.all { it==null }) row.misses+1 else 0
+                        if(row.misses>=2) {
+                            rows.remove(id)
+                            // Retain the retry timer; try the last valid angle first.
+                            searchOffset[id]=RowPose.angles.indexOf(row.lock.pose.angle).coerceAtLeast(0)
+                        }
                     }
                     val signal=shapes.map { fit -> fit?.let { (pix,hit)-> hit.digits.indices.map { DigitRow.oneOrSeven(pix.w,pix.h,pix.rgb,hit,it) } } }
                     val segments=shapes.map { fit -> fit?.let { (pix,hit) -> DigitRow.decodeSegments(pix.w,pix.h,pix.rgb,hit) } }
                     segmentTexts=segments
-                    val order=if(strict) frames.indices.filter { shapes[it]!=null }.sortedByDescending { shapes[it]!!.second.score } else frames.indices.toList()
+                    val order=if(strict) frames.indices.filter { shapes[it]!=null }.sortedWith(compareByDescending<Int> { segments[it]!=null }.thenByDescending { shapes[it]!!.second.score }) else frames.indices.toList()
                     for (i in order) {
                         val left=roiEnd-SystemClock.elapsedRealtime()
                         if (left < 20 || (candidate.any { it["skipped"]!=true } && left < 75)) break
@@ -920,9 +944,13 @@ class MainActivity : FlutterActivity() {
                             (raw["error"] == null || text.contains(' '))) {
                             FieldReadDecision.resolve(text,segments[i],signal[i],segments.filterIndexed { index,_ -> index!=i }.filterNotNull())
                         } else null
-                        if(resolved==null) { held=true; reason="三位整数、笔画或帧间证据不足，需复核"; continue }
+                        if(resolved==null) {
+                            frameReject[i]=if(Regex("[0-9]{2}").matches(text)) "two_digits_not_admitted" else "ocr_or_segment_evidence_insufficient"
+                            if(pick<0) { held=true; reason="三位整数、笔画或帧间证据不足，需复核" }
+                            continue
+                        }
                         if(pick<0) { pick=i; finalText=resolved; reason=null }
-                        else if(resolved!=finalText) { pick=-1; held=true; reason="同周期完整帧读数不一致"; break }
+                        else if(resolved!=finalText) { frameReject[pick]="conflicting_full_frames"; frameReject[i]="conflicting_full_frames"; pick=-1; held=true; reason="同周期完整帧读数不一致"; break }
                         // One complete frame for high-quality reads; inspect another when there's an OCR/segment conflict or a weak read.
                         if ((raw["confidence"] as Number).toDouble()>=.85 &&
                             (segments[i]==resolved || (resolved==text && shapes.count { it!=null }==1))) break
@@ -941,7 +969,13 @@ class MainActivity : FlutterActivity() {
                     val info=frameInfo[i]+mapOf("index" to i,"adopted" to (i==pick),"ocrMs" to frameMillis[i],
                         "text" to candidate[i]["text"],"confidence" to candidate[i]["confidence"],
                         "segmentText" to segmentTexts.getOrNull(i),
-                        "angleDegrees" to row?.pose?.angle,"sourceQuad" to sourceQuad[i],"transform" to row?.pose?.kind,
+                        "angleDegrees" to row?.lock?.pose?.angle,"sourceQuad" to sourceQuad[i],"transform" to row?.lock?.pose?.kind,
+                        "rejectReason" to (frameReject[i] ?: when {
+                            inner==null -> "pose_not_confirmed"
+                            candidate[i]["skipped"]==true -> "not_selected_for_inference_or_budget"
+                            pick<0 -> reason
+                            else -> null
+                        }),
                         "stage" to when { inner==null -> "locate"; candidate[i]["skipped"]==true -> "not_inferred"; else -> "recognize" },
                         "error" to candidate[i]["error"],"inferenceSkipped" to (candidate[i]["skipped"]==true))
                     if(evidenceKey!=null && slot!=null) {
@@ -996,6 +1030,8 @@ class MainActivity : FlutterActivity() {
         fixed30Reported = false
         activeLens = null
         antiBanding = null
+        antiBandingModes = emptyList()
+        requestedAntiBanding = null
         af = null
         ae = null
         provider?.unbindAll()
