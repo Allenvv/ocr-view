@@ -22,6 +22,21 @@ class SlowSource extends DemoSource {
 }
 
 void main() {
+  test('physical OCR direction does not rotate the portrait preview', () {
+    for (var turns = 0; turns < 4; turns++) {
+      final state = CameraState({
+        'width': 1080,
+        'height': 1920,
+        'turns': 0,
+        'ocrTurns': turns,
+      });
+      expect(state.ocrTurns, turns);
+      expect(state.turns, 0);
+      expect(state.aspect, 9 / 16);
+      expect(state.canonicalAspect, 9 / 16);
+    }
+  });
+
   test(
     'unverified camera, periods, and capacity cannot start a batch',
     () async {

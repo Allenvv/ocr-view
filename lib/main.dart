@@ -474,7 +474,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
   };
   List<Roi> get activeInner => switch (source) {
     NativeSource native
-        when native.innerTurns == camera?.turns &&
+        when native.innerTurns == camera?.ocrTurns &&
             native.innerGeometry == camera?.data['analysisGeometry'] =>
       native.innerRois,
     _ => const [],
@@ -572,6 +572,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
                       camera?.data['adjustSupported'] ||
                   next.aspect != camera?.aspect ||
                   next.turns != camera?.turns ||
+                  next.ocrTurns != camera?.ocrTurns ||
                   next.data['analysisGeometry'] !=
                       camera?.data['analysisGeometry'] ||
                   next.bufferTurns != camera?.bufferTurns ||
@@ -741,6 +742,8 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
   void updateOrientationPolicy({bool reset = false}) {
     final List<DeviceOrientation> next = reset
         ? const []
+        : Platform.isAndroid && status == 1 && !demo
+        ? const [DeviceOrientation.portraitUp]
         : trendFullscreen
         ? const [
             DeviceOrientation.landscapeLeft,
@@ -1147,6 +1150,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
               'viewportVersion',
               'newFrameConfirmed',
               'displayTurns',
+              'ocrTurns',
             ])
               k: data[k],
           },

@@ -2,93 +2,172 @@ package com.lab.pm25_capture
 
 import kotlin.math.*
 
-/** Variable-width printed integer rows. The fixed three-digit LED path stays separate. */
+/** Find the complete oriented row in source space, then sample only that quadrilateral. */
 internal object IntegerRow {
     data class Fit(val pose:RowPose,val raster:ScreenPixels,val box:DigitRow.Box,val digits:Int,val score:Double) {
-        fun crop()=raster.crop(box)
         fun quad()=pose.quad(box,raster)
+        fun crop()=ScreenPixels(box.w,box.h,IntArray(box.w*box.h) { i ->
+            val x=box.l+i%box.w+.5; val y=box.t+i/box.w+.5
+            raster.color(pose.x(x,y,raster.w,raster.h),pose.y(x,y,raster.w,raster.h))
+        })
     }
 
-    private fun locate(p:ScreenPixels,pose:RowPose):Fit? {
+    private data class Ink(val pixels:IntArray,val edge:Boolean)
+    private data class Projected(val box:DigitRow.Box,val area:Int,val edge:Boolean)
+    val angles=listOf(0)+(8..56 step 4).flatMap { listOf(-it,it) }
+
+    // Segment once in the unrotated source: artificial corners of a rotated canvas
+    // cannot be mistaken for ink, and strokes touching the original ROI edge stay visible.
+    private fun components(p:ScreenPixels):List<List<Ink>> {
         val (w,h)=p
-        if(w<14 || h<14) return null
+        if(w<14 || h<14) return emptyList()
         val gray=IntArray(w*h) { i ->
             val rgb=p.rgb[i]; (77*(rgb shr 16 and 255)+150*(rgb shr 8 and 255)+29*(rgb and 255)) shr 8
         }
-        val border=(0 until gray.size).filter { it%w==0 || it%w==w-1 || it/w==0 || it/w==h-1 }.map { gray[it] }.sorted()
-        val bg=border[border.size/2]
-        var best:Fit?=null
-        for(sign in listOf(1,-1)) {
+        val border=IntArray(256)
+        for(i in gray.indices) if(i%w==0 || i%w==w-1 || i/w==0 || i/w==h-1) border[gray[i]]++
+        var count=0
+        val bg=border.indices.first { count+=border[it]; count>=w+h-2 }
+        return listOf(1,-1).mapNotNull { sign ->
             val contrast=IntArray(gray.size) { (gray[it]-bg)*sign }
             val levels=IntArray(256)
             contrast.forEach { if(it>0) levels[it]++ }
             var tail=0
-            val peak=(255 downTo 1).firstOrNull { tail+=levels[it]; tail>=max(5,w*h/100) } ?: continue
-            if(peak<34) continue
+            val peak=(255 downTo 1).firstOrNull { tail+=levels[it]; tail>=max(5,w*h/120) } ?: return@mapNotNull null
+            if(peak<34) return@mapNotNull null
             val mask=BooleanArray(gray.size) { contrast[it]>=max(29.0,peak*.55) }
-            val seen=BooleanArray(gray.size)
             val queue=IntArray(gray.size)
-            val glyphs=mutableListOf<DigitRow.Box>()
+            val out=mutableListOf<Ink>()
             for(i in mask.indices) {
-                if(seen[i] || !mask[i]) continue
-                var l=w; var r=0; var t=h; var b=0
-                var head=0; var count=1; queue[0]=i; seen[i]=true
-                while(head<count) {
+                if(!mask[i]) continue
+                var head=0; var size=1; var edge=false
+                queue[0]=i; mask[i]=false
+                while(head<size) {
                     val k=queue[head++]; val x=k%w; val y=k/w
-                    l=min(l,x);r=max(r,x+1);t=min(t,y);b=max(b,y+1)
+                    if(x<=1 || y<=1 || x>=w-2 || y>=h-2) edge=true
                     for(yy in max(0,y-1)..min(h-1,y+1)) for(xx in max(0,x-1)..min(w-1,x+1)) {
                         val j=yy*w+xx
-                        if(mask[j] && !seen[j]) { queue[count++]=j; seen[j]=true }
+                        if(mask[j]) { queue[size++]=j; mask[j]=false }
                     }
                 }
-                val box=DigitRow.Box(l,t,r,b)
-                if(box.h>=max(9.0,h*.20) && box.w>=2 && box.w<=box.h*1.07 &&
-                    count>=box.h*1.5 && count in (box.w*box.h*.15).toInt()..(box.w*box.h*.92).toInt()) glyphs.add(box)
+                if(size>=max(8,w*h/550)) out.add(Ink(queue.copyOf(size),edge))
+            }
+            out.takeIf { it.isNotEmpty() }
+        }
+    }
+
+    private fun locate(p:ScreenPixels,ink:List<List<Ink>>,angle:Int):Fit? {
+        val (w,h)=p
+        val pose=RowPose(angle)
+        val inverse=RowPose(-angle)
+        var best:Fit?=null
+        for(polarity in ink) {
+            val parts=polarity.map { component ->
+                var l=Double.POSITIVE_INFINITY; var t=l; var r=Double.NEGATIVE_INFINITY; var b=r
+                for(i in component.pixels) {
+                    val x=i%w+.5; val y=i/w+.5
+                    val u=inverse.x(x,y,w,h); val v=inverse.y(x,y,w,h)
+                    l=min(l,u);r=max(r,u);t=min(t,v);b=max(b,v)
+                }
+                Projected(DigitRow.Box(floor(l).toInt(),floor(t).toInt(),ceil(r).toInt(),ceil(b).toInt()),component.pixels.size,component.edge)
+            }
+            val glyphs=parts.filter { (box,area,edge) ->
+                !edge && box.h>=max(9.0,min(w,h)*.14) && box.w>=2 && box.w<=box.h*1.08 &&
+                    area>=box.h*1.5 && area in (box.w*box.h*.14).toInt()..(box.w*box.h*.92).toInt()
             }
             for(seed in glyphs) {
-                val row=glyphs.filter { abs(it.t-seed.t)<=seed.h*.25 && abs(it.b-seed.b)<=seed.h*.25 }.sortedBy { it.l }
-                if(row.size !in 1..6 || row.zipWithNext().any { (a,b)-> b.l-a.r !in 0..(seed.h*.65).toInt() }) continue
-                val l=row.first().l; val r=row.last().r; val t=row.minOf { it.t }; val b=row.maxOf { it.b }
-                val pad=max(2,((b-t)*.10).roundToInt())
-                // Don't return only the remaining glyphs of a row clipped by the ROI.
-                if(l<2 || r>w-2 || t<2 || b>h-2) continue
-                if((max(0,t-1) until min(h,b+1)).any { y -> mask[y*w] || mask[y*w+w-1] } ||
-                    (l until r).any { x -> mask[x] || mask[(h-1)*w+x] }) continue
-                val box=DigitRow.Box(max(0,l-pad),max(0,t-pad),min(w,r+pad),min(h,b+pad))
-                val spread=row.maxOf { it.t }-t+b-row.minOf { it.b }
-                val score=(b-t).toDouble()/h+row.size*.12-spread.toDouble()/(b-t)-abs(pose.angle)*.004
-                val fit=Fit(pose,p,box,row.size,score)
-                if(fit.quad().all { (x,y)-> x in 0.0..1.0 && y in 0.0..1.0 } && score>(best?.score ?: -1.0)) best=fit
+                val base=seed.box
+                val row=glyphs.filter { abs(it.box.t-base.t)<=base.h*.26 && abs(it.box.b-base.b)<=base.h*.26 }.sortedBy { it.box.l }
+                if(row.size !in 1..6 || row.zipWithNext().any { (a,b)-> b.box.l-a.box.r !in -2..(base.h*.58).toInt() }) continue
+                val l=row.minOf { it.box.l }; val r=row.maxOf { it.box.r }; val t=row.minOf { it.box.t }; val b=row.maxOf { it.box.b }
+                val height=b-t
+                val minArea=row.minOf { it.area }
+                // Do not accept an isolated glyph if other substantial strokes sit beside it,
+                // or a neighbour was cut by the original ROI. Small/far decorations are OK.
+                if(parts.any { part ->
+                    if(part in row) false else {
+                        val q=part.box
+                        val common=min(b,q.b)-max(t,q.t)
+                        val gap=max(l-q.r,q.l-r)
+                        val nearby=gap<=height*.72 && common>=min(height,q.h)*.48
+                        val similar=q.h>=height*.56 && part.area>=minArea*.26 && q.w<=q.h*1.32
+                        val clipped=part.edge && part.area>=max(8.0,minArea*.025) && q.h>=height*.10
+                        val centerDistance=hypot((q.l+q.r-l-r)*.5,(q.t+q.b-t-b)*.5)
+                        val adjacentToMember=row.any { glyph ->
+                            val g=glyph.box
+                            hypot((q.l+q.r-g.l-g.r)*.5,(q.t+q.b-g.t-g.b)*.5)<=g.h*1.22
+                        }
+                        (nearby || adjacentToMember || (row.size==1 && centerDistance<=height*1.55)) && (similar || clipped)
+                    }
+                }) continue
+                // The unpadded ink and its safety margin must lie inside the *source* ROI.
+                val maxPad=max(2,(height*.10).roundToInt())
+                val box=(maxPad downTo 1).firstNotNullOfOrNull { pad ->
+                    DigitRow.Box(l-pad,t-pad,r+pad,b+pad).takeIf { candidate ->
+                        pose.quad(candidate,p).all { (x,y)-> x in 0.0..1.0 && y in 0.0..1.0 }
+                    }
+                } ?: continue
+                val spread=row.maxOf { it.box.t }-t+b-row.minOf { it.box.b }
+                val score=row.size*.40+height.toDouble()/min(w,h)-spread.toDouble()/height*1.30-abs(angle)*.002
+                if(score>(best?.score ?: Double.NEGATIVE_INFINITY)) best=Fit(pose,p,box,row.size,score)
             }
         }
         return best
     }
 
-    fun observe(source:ScreenPixels,pose:RowPose):Fit?=locate(pose.rectify(source),pose)
+    fun observe(source:ScreenPixels,pose:RowPose):Fit? = locate(source,components(source),pose.angle)
 
+    /** Lock row position, not value/width; compare the oriented box after mapping back. */
     fun sameRow(a:Fit,b:Fit):Boolean {
-        val u=a.box; val v=b.box
-        val h=max(u.h,v.h)
-        return abs(u.t-v.t)<=h*.23 && abs(u.b-v.b)<=h*.23 && max(u.l,v.l)<min(u.r,v.r)
+        val u=a.quad(); val v=b.quad()
+        fun overlaps(axis:(Pair<Double,Double>)->Double)=max(u.minOf(axis),v.minOf(axis))<min(u.maxOf(axis),v.maxOf(axis))
+        // Preserve room for changes in digit count and moderate pose changes.
+        val old=(u[0].second+u[2].second)/2
+        val now=(v[0].second+v[2].second)/2
+        val height=max(u.maxOf { it.second }-u.minOf { it.second },v.maxOf { it.second }-v.minOf { it.second })
+        return overlaps { it.first } && overlaps { it.second } && abs(old-now)<=height*.42
     }
 
-    fun probe(source:ScreenPixels):Fit? = listOf(0,-8,8,-16,16,-24,24).mapNotNull { observe(source,RowPose(it)) }.maxByOrNull { it.score }
-
-    fun confirm(images:List<ScreenPixels>,withinBudget:()->Boolean):Fit? {
+    fun follow(source:ScreenPixels,anchor:Fit,withinBudget:()->Boolean):Fit? {
+        val ink=components(source)
+        val base=anchor.pose.angle
         var best:Fit?=null
-        for(angle in listOf(0,-8,8,-16,16,-24,24)) {
+        for(delta in listOf(0,-4,4,-8,8,-12,12)) {
             if(!withinBudget()) break
-            val pose=RowPose(angle)
+            val fit=locate(source,ink,base+delta)?.takeIf { sameRow(anchor,it) } ?: continue
+            if(fit.score>(best?.score ?: Double.NEGATIVE_INFINITY)) best=fit
+            if(delta==0 && fit.digits==anchor.digits && fit.score>=anchor.score-.08) break
+        }
+        return best
+    }
+
+    fun probe(source:ScreenPixels):Fit? {
+        val ink=components(source)
+        return angles.mapNotNull { locate(source,ink,it) }.maxByOrNull { it.score }
+    }
+
+    fun confirm(images:List<ScreenPixels>,order:List<Int> = angles,withinBudget:()->Boolean):Fit? {
+        if(images.size<2) return null
+        val inputs=images.map { it to components(it) }
+        var best:Fit?=null
+        var score=Double.NEGATIVE_INFINITY
+        for(angle in order) {
+            if(!withinBudget()) break
             val seen=mutableListOf<Fit>()
-            for(image in images) {
+            for((image,ink) in inputs) {
                 if(!withinBudget()) break
-                val fit=observe(image,pose) ?: continue
-                if(seen.any { sameRow(it,fit) } && fit.score>(best?.score ?: -1.0)) best=fit
+                val fit=locate(image,ink,angle) ?: continue
+                for(other in seen) if(sameRow(other,fit)) {
+                    // A single connected glyph supplies no reliable baseline angle.
+                    if(angle!=0 && fit.digits==1 && other.digits==1) continue
+                    val mean=(fit.score+other.score)/2
+                    if(mean>score) { best=fit; score=mean }
+                }
                 seen.add(fit)
             }
         }
         return best
     }
 
-    fun accepts(text:String,digits:Int):Boolean = text.length==digits && text.all { it in '0'..'9' }
+    fun accepts(text:String,digits:Int):Boolean = digits in 1..6 && text.length==digits && text.all { it in '0'..'9' }
 }

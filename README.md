@@ -19,7 +19,7 @@ flutter build windows --release --dart-define=PM25_HARDWARE_VALIDATION=true
 ## 正式模型资产
 
 - **Android：** APK 自带 PaddlePaddle 官方 [en_PP-OCRv5_mobile_rec ONNX 导出](https://huggingface.co/PaddlePaddle/en_PP-OCRv5_mobile_rec_onnx/tree/3fafbc3b5dcf93dd72add9f48368be8a3a2cd33b)，固定提交 `3fafbc3b5dcf93dd72add9f48368be8a3a2cd33b`（Apache-2.0）。构建和加载分别检查 ONNX、CTC 字典、原始配置的 SHA-256。模型仅识别、不检测：输入 `1×3×48×320` BGR，等比缩放、右侧填充；按字典解码 438 类 CTC 概率，只接受完整十进制数字。无需联网或手动复制模型。发布构建只开放已实测登记的组合；当前验收包可在 AF/AE 确认锁定后直接开始真实采集。
-- **Android 方向：** 从 CameraX 同一分析视口定向渲染预览，纹理不再接收相机隐式传感器旋转。Dart 仅应用屏幕旋转差量；ROI 手势、识别、快照与对焦/测光点均按同一视口换算。旧模板需在新预览核对、必要时重画。验收通过后才填 `accepted-profiles.json`：`fingerprint`、`cameraId`、`modelSha256`、`runtimeVersion`、`width`、`height`、`periodMs`、`roiCount`。
+- **Android 方向：** 从 CameraX 同一分析视口定向渲染预览，纹理不再接收相机隐式传感器旋转。实时采集固定竖式视口；设备姿态只校正 OCR 输入，不旋转预览或交换运动轴。ROI、候选四角、外框证据和对焦/测光点统一映射到该视口。旧模板需在新预览核对、必要时重画。验收通过后才填 `accepted-profiles.json`：`fingerprint`、`cameraId`、`modelSha256`、`runtimeVersion`、`width`、`height`、`periodMs`、`roiCount`。
 - **Windows（本轮未变更）：** 现有 Windows 适配器仍使用 `1×1×H×W` 灰度和 `1×T×12` CTC logits，`rec.dict` 内容为 `0123456789.`；不可直接用新版 Android 权重替换。
 - **Windows：** 设置 `PM25_ORT_ROOT` 指向目标 x64 ONNX Runtime SDK，`PM25_WINDOWS_ASSETS` 指向含 `rec.onnx`、`rec.dict`、`rec.conf`、`uvc.conf` 的离线资产目录；在干净的 Windows 构建目录编译。`rec.conf` 首行是 `width height mean scale version sha256`。`uvc.conf` 首行是 `"UVC符号链接" width height fps分子 fps分母 {原生媒体子类型GUID} modelSha256 runtimeVersion "计算机名"`，带引号的字段使用 C++ `std::quoted` 转义（反斜杠写两遍）。链接来自 Media Foundation 的 `MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK`。后续每行是已经通过验收的 `periodMs roiCount`，测量包可留空。安装时应用把档位与实际连接设备、原生模式、模型和运行库匹配。固定模式不代表 AF/AE 锁定；实际曝光和对焦工位配置须在现场单独核查。
 

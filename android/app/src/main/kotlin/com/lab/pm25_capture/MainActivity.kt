@@ -120,7 +120,8 @@ class MainActivity : FlutterActivity() {
     private var lastSampleSensorNs = Long.MIN_VALUE
     @Volatile private var zoomBarrierNs = 0L
     @Volatile private var zoomInFlight = false
-    private var pose: Int? = null
+    @Volatile private var pose: Int? = null
+    @Volatile private var canonicalRotation = Surface.ROTATION_0
     @Volatile private var poseEpoch = 0L
     @Volatile private var poseChangedNs = 0L
     private val orientationListener by lazy {
@@ -270,7 +271,7 @@ class MainActivity : FlutterActivity() {
                     else if (probeRunning) result.error("busy", "识别测试运行中", null)
                     else {
                         probeRunning = true
-                        val turns = currentDisplayTurns()
+                        val turns = currentOcrTurns()
                         worker.execute {
                             val reading = model?.recognize(frame, roi, turns)
                             runOnUiThread { probeRunning = false; result.success(reading) }
@@ -287,30 +288,29 @@ class MainActivity : FlutterActivity() {
     private fun report(): Map<String, Any?> {
         val storage = storageReady()
         val capacities = capacities()
-        // The analysis/ROI coordinate system stays locked to rotation 0.
-        // The texture is canonical; Flutter may rotate it for monitoring only.
+        // The texture and ROI coordinates stay in the fixed portrait view.
+        // The physical orientation only corrects the OCR raster.
         val cameraInfo = boundCamera?.cameraInfo
-        val turns = currentDisplayTurns()
+        val turns = currentOcrTurns()
         val frame = latest
         val canonicalWidth = frame?.uprightWidth ?: 9
         val canonicalHeight = frame?.uprightHeight ?: 16
-        val swap = turns % 2 != 0
-        val exchange = frame != null && ((frame.rotation / 90 + turns) % 2 != 0)
+        val exchange = frame != null && (frame.rotation / 90 % 2 != 0)
         val exposure = boundCamera?.cameraInfo?.exposureState
         val zoom = cameraInfo?.zoomState?.value
         return mapOf("zoomRatio" to zoom?.zoomRatio, "minZoom" to zoom?.minZoomRatio, "maxZoom" to zoom?.maxZoomRatio,
             "textureId" to if (frame != null) texture?.id() else null,
-            "width" to if (swap) canonicalHeight else canonicalWidth, "height" to if (swap) canonicalWidth else canonicalHeight,
-            "turns" to turns, "analysisGeometry" to frame?.let { geometry(generation,poseEpoch,it,turns).joinToString(":") }, "bufferTurns" to 0, "viewportSchemaVersion" to 2,
+            "width" to canonicalWidth, "height" to canonicalHeight,
+            "turns" to 0, "ocrTurns" to turns, "analysisGeometry" to frame?.let { geometry(generation,poseEpoch,it,turns).joinToString(":") }, "bufferTurns" to 0, "viewportSchemaVersion" to 2,
             "analysisOutputWidth" to frame?.let { if (exchange) it.sourceHeight else it.sourceWidth },
             "analysisOutputHeight" to frame?.let { if (exchange) it.sourceWidth else it.sourceHeight },
-            "previewWidth" to frame?.let { if (swap) canonicalHeight else canonicalWidth },
-            "previewHeight" to frame?.let { if (swap) canonicalWidth else canonicalHeight },
+            "previewWidth" to frame?.let { canonicalWidth },
+            "previewHeight" to frame?.let { canonicalHeight },
             "previewFps" to previewFps, "antiBanding" to antiBanding,
             "antiBandingModes" to antiBandingModes, "requestedAntiBanding" to requestedAntiBanding,
             "fixed30Requested" to fixed30Requested, "fixed30Reported" to fixed30Reported,
             "lensId" to activeLens?.key,
-            "viewportVersion" to poseEpoch, "displayTurns" to turns, "newFrameConfirmed" to (latest?.let(::confirmedFrame)==true),
+            "viewportVersion" to poseEpoch, "displayTurns" to 0, "newFrameConfirmed" to (latest?.let(::confirmedFrame)==true),
             "lenses" to lenses.filterNot { it.key in unavailableLenses }.map { mapOf("id" to it.key, "mm" to it.equivalent) },
             "adjustSupported" to (boundCamera != null && freshFrame()),
             "aeLockSupported" to (cameraInfo?.let { Camera2CameraInfo.from(it).getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) } == true),
@@ -364,8 +364,9 @@ class MainActivity : FlutterActivity() {
                 val display = displayRotation()
                 val sideways = display == Surface.ROTATION_90 || display == Surface.ROTATION_270
                 val naturalLandscape = (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) != sideways
-                val ratio = if (naturalLandscape) Rational(16, 9) else Rational(9, 16)
-                val rotation = Surface.ROTATION_0
+                val ratio = Rational(9, 16)
+                val rotation = if (naturalLandscape) Surface.ROTATION_90 else Surface.ROTATION_0
+                canonicalRotation = rotation
                 val cameraInfo = cameras.getCameraInfo(selector)
                 val resolution = ResolutionSelector.Builder()
                     .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
@@ -645,10 +646,10 @@ class MainActivity : FlutterActivity() {
     @Suppress("DEPRECATION")
     private fun displayRotation(): Int = windowManager.defaultDisplay.rotation
 
-    private fun currentDisplayTurns(): Int {
+    private fun currentOcrTurns(): Int {
         val cameraInfo = boundCamera?.cameraInfo ?: return 0
-        return Math.floorMod(cameraInfo.getSensorRotationDegrees(pose ?: displayRotation()) -
-            cameraInfo.getSensorRotationDegrees(Surface.ROTATION_0), 360) / 90
+        return Math.floorMod(cameraInfo.getSensorRotationDegrees(pose ?: canonicalRotation) -
+            cameraInfo.getSensorRotationDegrees(canonicalRotation), 360) / 90
     }
 
     private fun recentForOcr(frame: LumaFrame): Boolean {
@@ -663,7 +664,7 @@ class MainActivity : FlutterActivity() {
             "frameArrivalAgeMs" to (sampledAt - frame.receivedNs) / 1_000_000,
             "sensorAgeMs" to if (frame.realtimeSensor) (sampledAt - frame.sensorTimeNs) / 1_000_000 else null,
             "sensorTimestampNs" to frame.sensorTimeNs.toString(),
-            "displayTurns" to turns, "analysisRotationDegrees" to frame.rotation, "canonicalWidth" to frame.uprightWidth, "canonicalHeight" to frame.uprightHeight)
+            "displayTurns" to 0, "ocrTurns" to turns, "analysisRotationDegrees" to frame.rotation, "canonicalWidth" to frame.uprightWidth, "canonicalHeight" to frame.uprightHeight)
     }
 
     private fun confirmedFrame(frame:LumaFrame):Boolean {
@@ -675,7 +676,7 @@ class MainActivity : FlutterActivity() {
     private fun viewportState():Map<String,Any?> = mapOf(
         "sessionId" to generation,"lensId" to activeLens?.key,"viewportVersion" to poseEpoch,
         "zoomRatio" to boundCamera?.cameraInfo?.zoomState?.value?.zoomRatio,
-        "newFrameConfirmed" to (latest?.let(::confirmedFrame)==true),"displayTurns" to currentDisplayTurns())
+        "newFrameConfirmed" to (latest?.let(::confirmedFrame)==true),"displayTurns" to 0, "ocrTurns" to currentOcrTurns())
 
     private fun qualitySample(roi: Map<*, *>?, result: MethodChannel.Result) {
         val frame = latest
@@ -686,7 +687,7 @@ class MainActivity : FlutterActivity() {
             result.error("quality_sample_unavailable", "请等待当前操作结束并确认相机、ROI 和模型已就绪", null); return
         }
         val token = generation
-        val turns = currentDisplayTurns()
+        val turns = currentOcrTurns()
         val info = diagnostics(frame, turns, SystemClock.elapsedRealtimeNanos()) + mapOf(
             "deviceModel" to android.os.Build.MODEL, "lensId" to activeLens?.key,
             "zoomRatio" to boundCamera?.cameraInfo?.zoomState?.value?.zoomRatio, "locked" to locked)
@@ -717,7 +718,7 @@ class MainActivity : FlutterActivity() {
             runOnUiThread {
                 probeRunning = false
                 if (token != generation) result.error("camera_lost", "采集样本时相机会话已结束", null)
-                else if (before["viewportVersion"] != poseEpoch || turns != currentDisplayTurns())
+                else if (before["viewportVersion"] != poseEpoch || turns != currentOcrTurns())
                     result.error("viewport_changed", "截图期间视口发生变化，请重新截取", null)
                 else sample.onSuccess { result.success(it + mapOf("viewportBefore" to before,"viewportAfter" to viewportState())) }.onFailure { result.error("quality_sample_failed", it.message, null) }
             }
@@ -787,7 +788,14 @@ class MainActivity : FlutterActivity() {
             nextLocate[id]=now+900
             val images=frames.map { it.screenPixels(outer,turns,160,exact=auto) }
             if(auto) {
-                val fit=IntegerRow.confirm(images) { SystemClock.elapsedRealtime()<deadline } ?: continue
+                val angles=IntegerRow.angles
+                val offset=searchOffset[id] ?: 0
+                val fit=IntegerRow.confirm(images,angles.drop(offset)+angles.take(offset)) { SystemClock.elapsedRealtime()<deadline }
+                if(fit==null) {
+                    searchOffset[id]=(offset+6)%angles.size
+                    continue
+                }
+                searchOffset.remove(id)
                 integers[id]=IntegerLock(outer,fit,innerRegion(outer,turns,fit.quad()))
                 continue
             }
@@ -807,7 +815,7 @@ class MainActivity : FlutterActivity() {
         val first=latest
         val token=generation
         val epoch=poseEpoch
-        val turns=currentDisplayTurns()
+        val turns=currentOcrTurns()
         val barrier=maxOf(poseChangedNs,zoomBarrierNs,SystemClock.elapsedRealtimeNanos())
         val rois=(args?.get("rois") as? List<*>)?.mapNotNull { it as? Map<*,*> }.orEmpty()
         if (first==null || args?.get("sessionId")!=token || !locked || probeRunning || rois.size !in 1..8) {
@@ -831,7 +839,7 @@ class MainActivity : FlutterActivity() {
             val inner=rows.values.map { it.inner }+integers.values.map { it.inner }
             runOnUiThread {
                 probeRunning=false
-                if (token!=generation || epoch!=poseEpoch || turns!=currentDisplayTurns() || latest?.let { geometry(token,epoch,it,turns) }!=key || !locked) result.error("prepare_changed","定位期间相机、方向或锁定发生变化",null)
+                if (token!=generation || epoch!=poseEpoch || turns!=currentOcrTurns() || latest?.let { geometry(token,epoch,it,turns) }!=key || !locked) result.error("prepare_changed","定位期间相机、方向或锁定发生变化",null)
                 else result.success(mapOf("innerRois" to inner,"innerTurns" to turns,"innerGeometry" to key.joinToString(":")))
             }
         }
@@ -862,7 +870,7 @@ class MainActivity : FlutterActivity() {
         val low = (args["low"] as? Number)?.toDouble() ?: .60
         probeRunning = true
         val deadline = SystemClock.elapsedRealtime() + budget
-        val turns = currentDisplayTurns()
+        val turns = currentOcrTurns()
         val epoch = poseEpoch
         worker.execute {
             val readings = mutableListOf<Map<String, Any>>()
@@ -910,6 +918,7 @@ class MainActivity : FlutterActivity() {
                 val inner=when { strict -> row?.inner; auto -> integer?.inner; else -> region }
                 val cropRegions=arrayOfNulls<Map<String,Any>>(frames.size)
                 val glyphCounts=IntArray(frames.size)
+                val cropAngles=arrayOfNulls<Int>(frames.size)
                 val rectified=arrayOfNulls<ScreenPixels>(frames.size)
                 val sourceQuad=arrayOfNulls<Any>(frames.size)
                 val frameReject=arrayOfNulls<String>(frames.size)
@@ -937,9 +946,9 @@ class MainActivity : FlutterActivity() {
                     } else emptyList()
                     if(integer!=null) {
                         for((i,source) in frames.withIndex()) {
-                            val fit=IntegerRow.observe(source.screenPixels(region,turns,160,exact=true),integer.fit.pose)
-                                ?.takeIf { IntegerRow.sameRow(integer.fit,it) }
+                            val fit=IntegerRow.follow(source.screenPixels(region,turns,160,exact=true),integer.fit) { SystemClock.elapsedRealtime()<roiEnd }
                             if(fit==null) { frameReject[i]="integer_row_incomplete_or_shifted"; continue }
+                            cropAngles[i]=fit.pose.angle
                             val cropRegion=innerRegion(region,turns,fit.quad())
                             cropRegions[i]=cropRegion
                             sourceQuad[i]=cropRegion["quad"]
@@ -947,7 +956,10 @@ class MainActivity : FlutterActivity() {
                             glyphCounts[i]=fit.digits
                         }
                         integer.misses=if(rectified.all { it==null }) integer.misses+1 else 0
-                        if(integer.misses>=2) integers.remove(id)
+                        if(integer.misses>=2) {
+                            integers.remove(id)
+                            searchOffset[id]=IntegerRow.angles.indexOf(integer.fit.pose.angle).coerceAtLeast(0)
+                        }
                     }
                     if (strict && row!=null) {
                         row.misses=if(shapes.all { it==null }) row.misses+1 else 0
@@ -1011,7 +1023,7 @@ class MainActivity : FlutterActivity() {
                     val info=frameInfo[i]+mapOf("index" to i,"adopted" to (i==pick),"ocrMs" to frameMillis[i],
                         "text" to candidate[i]["text"],"confidence" to candidate[i]["confidence"],
                         "segmentText" to segmentTexts.getOrNull(i),
-                        "angleDegrees" to (row?.lock?.pose?.angle ?: integer?.fit?.pose?.angle),"glyphCount" to glyphCounts[i].takeIf { it>0 },"sourceQuad" to sourceQuad[i],"transform" to (row?.lock?.pose?.kind ?: integer?.fit?.pose?.kind),
+                        "angleDegrees" to (row?.lock?.pose?.angle ?: cropAngles[i]),"glyphCount" to glyphCounts[i].takeIf { it>0 },"sourceQuad" to sourceQuad[i],"transform" to (row?.lock?.pose?.kind ?: cropAngles[i]?.let { if(it==0) "identity" else "rotation" }),
                         "rejectReason" to (frameReject[i] ?: when {
                             inner==null -> "pose_not_confirmed"
                             candidate[i]["skipped"]==true -> "not_selected_for_inference_or_budget"
@@ -1024,8 +1036,8 @@ class MainActivity : FlutterActivity() {
                         val modelImage=inputPng[i]
                         val ref=evidence.queue(evidenceKey,slot,roiIndex+1,i,info+mapOf("device" to id,"scheduledAtMs" to slot,
                             "outerRoi" to region,"innerRoi" to (cropRegions[i] ?: selectedInner),"locationState" to location,
-                            "finalText" to finalText,"finalReason" to reason)) {
-                            val source=frames[i]; source.screenPixels(region,turns,maxOf(source.uprightWidth,source.uprightHeight),exact=true).let { Triple(it,rectified[i],modelImage) }
+                            "finalText" to finalText,"finalReason" to reason,"outerImageTurns" to 0)) {
+                            val source=frames[i]; source.screenPixels(region,0,maxOf(source.uprightWidth,source.uprightHeight),exact=true).let { Triple(it,rectified[i],modelImage) }
                         }
                         info+ref+(if(rectified[i]!=null && ref.containsKey("outerImage"))
                             mapOf("rectifiedImage" to (ref["outerImage"] as String).replace("-outer.png","-rectified.png")) else emptyMap())+(if(modelImage!=null && ref.containsKey("outerImage"))
@@ -1047,7 +1059,7 @@ class MainActivity : FlutterActivity() {
                 if (generation == token) lastSampleSensorNs = frames.last().sensorTimeNs
                 when {
                     generation != token || !freshFrame() -> result.error("camera_lost", "相机会话已失效", null)
-                    poseEpoch != epoch || turns != currentDisplayTurns() || latest?.let { geometry(token,epoch,it,turns) }!=key -> result.error("orientation_changed", "采样期间分析方向或裁切变化，丢弃本轮", null)
+                    poseEpoch != epoch || turns != currentOcrTurns() || latest?.let { geometry(token,epoch,it,turns) }!=key -> result.error("orientation_changed", "采样期间分析方向或裁切变化，丢弃本轮", null)
                     !locked -> result.error("lock_lost", "采样期间 AF/AE 锁定失效", null)
                     readings.size != rois.size -> result.error("sample_incomplete", "采样未完成", null)
                     else -> result.success(mapOf("timestampMs" to roundTime, "readings" to readings,"innerRois" to innerRows,"innerTurns" to turns,"innerGeometry" to key.joinToString(":")))

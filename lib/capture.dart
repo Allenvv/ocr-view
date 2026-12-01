@@ -19,6 +19,7 @@ class CameraState {
   bool get probeSupported => data['probeSupported'] == true;
   bool get tuneSupported => data['tuneSupported'] == true;
   int get turns => data['turns'] as int? ?? 0;
+  int get ocrTurns => data['ocrTurns'] as int? ?? turns;
   String? get previewDescription {
     final pw = data['previewWidth'], ph = data['previewHeight'];
     final aw = data['analysisOutputWidth'], ah = data['analysisOutputHeight'];
