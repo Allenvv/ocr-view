@@ -137,6 +137,7 @@ class NativeSource implements CaptureSource {
   int? scheduledAt;
   List<Roi> innerRois = const [];
   int? innerTurns;
+  String? innerGeometry;
 
   Future<void> prepareRows(List<Roi> rois) async {
     final data = await channel
@@ -146,6 +147,7 @@ class NativeSource implements CaptureSource {
         })
         .timeout(const Duration(seconds: 4));
     innerTurns = data?['innerTurns'] as int?;
+    innerGeometry = data?['innerGeometry'] as String?;
     innerRois = [
       for (final row in data?['innerRois'] as List? ?? [])
         Roi.fromJson(row as Map),
@@ -179,6 +181,7 @@ class NativeSource implements CaptureSource {
     }
     if (result['innerRois'] case final List rows) {
       innerTurns = result['innerTurns'] as int?;
+      innerGeometry = result['innerGeometry'] as String?;
       innerRois = [for (final row in rows) Roi.fromJson(row as Map)];
     }
     return FrameReadings(result['timestampMs'] as int, [

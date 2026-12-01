@@ -467,8 +467,15 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
   final Map<String, List<Roi>> lensDrafts = {};
   bool lensReview = false;
   bool traceField = hardwareValidation;
+  String roiModeLabel(RoiReadMode mode) => switch (mode) {
+    RoiReadMode.autoInteger => '自动整数 · 位数可变',
+    RoiReadMode.fixedThree => '固定三位整数屏 · 缺位不入库',
+    RoiReadMode.outerOnly => '通用外框 · 允许小数',
+  };
   List<Roi> get activeInner => switch (source) {
-    NativeSource native when native.innerTurns == camera?.turns =>
+    NativeSource native
+        when native.innerTurns == camera?.turns &&
+            native.innerGeometry == camera?.data['analysisGeometry'] =>
       native.innerRois,
     _ => const [],
   };
@@ -565,6 +572,8 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
                       camera?.data['adjustSupported'] ||
                   next.aspect != camera?.aspect ||
                   next.turns != camera?.turns ||
+                  next.data['analysisGeometry'] !=
+                      camera?.data['analysisGeometry'] ||
                   next.bufferTurns != camera?.bufferTurns ||
                   !listEquals(next.crop, camera?.crop) ||
                   next.description != camera?.description ||
@@ -649,7 +658,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
       final missing = rois
           .where(
             (roi) =>
-                roi.screen3 &&
+                roi.usesInner &&
                 !input.innerRois.any((r) => r.device == roi.device),
           )
           .toList();
@@ -1221,9 +1230,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
                     leading: const Icon(Icons.crop_free),
                     title: Text(rois[i].device),
                     subtitle: Platform.isAndroid
-                        ? Text(
-                            rois[i].screen3 ? '三位整数屏 · 自动数字内框' : '通用外框 · 允许小数',
-                          )
+                        ? Text(roiModeLabel(rois[i].readMode))
                         : null,
                     selected: i == selected,
                     onTap: () => Navigator.pop(c, i),
@@ -1241,7 +1248,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
                           ),
                         if (Platform.isAndroid)
                           IconButton(
-                            tooltip: '切换三位屏／通用外框',
+                            tooltip: '选择读数模式',
                             icon: const Icon(Icons.pin_outlined),
                             onPressed: () =>
                                 Navigator.pop(c, rois.length * 3 + i),
@@ -1269,9 +1276,26 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
     if (i == null || !mounted) return;
     if (i >= rois.length * 3) {
       final n = i - rois.length * 3;
-      setState(
-        () => rois = [...rois]..[n] = rois[n].withScreen3(!rois[n].screen3),
+      final mode = await showDialog<RoiReadMode>(
+        context: context,
+        builder: (c) => SimpleDialog(
+          title: Text('${rois[n].device} · 读数模式'),
+          children: [
+            for (final mode in [
+              RoiReadMode.autoInteger,
+              RoiReadMode.fixedThree,
+              RoiReadMode.outerOnly,
+            ])
+              SimpleDialogOption(
+                onPressed: () => Navigator.pop(c, mode),
+                child: Text(roiModeLabel(mode)),
+              ),
+          ],
+        ),
       );
+      if (mode != null && mounted) {
+        setState(() => rois = [...rois]..[n] = rois[n].withReadMode(mode));
+      }
       return;
     }
     if (i >= rois.length * 2) {
@@ -1789,10 +1813,14 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
                       setState(() {
                         rois = [...rois];
                         if (i < 0) {
-                          rois.add(r);
+                          rois.add(
+                            Platform.isAndroid
+                                ? r.withReadMode(RoiReadMode.autoInteger)
+                                : r,
+                          );
                           selected = rois.length - 1;
                         } else {
-                          rois[i] = r.withScreen3(rois[i].screen3);
+                          rois[i] = r.withReadMode(rois[i].readMode);
                         }
                       });
                     },

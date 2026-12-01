@@ -18,10 +18,14 @@ String nextBatchNumber(DateTime now, Iterable<String> existing) {
 const samplingPeriods = [1000, 2000, 5000];
 const statuses = ['normal', 'review', 'failed'];
 
+enum RoiReadMode { fixedThree, autoInteger, outerOnly }
+
 class Roi {
   final String device;
   final double l, t, r, b;
-  final bool screen3;
+  final RoiReadMode readMode;
+  bool get screen3 => readMode == RoiReadMode.fixedThree;
+  bool get usesInner => readMode != RoiReadMode.outerOnly;
   final List<(double, double)> quad;
   const Roi(
     this.device,
@@ -29,9 +33,12 @@ class Roi {
     this.t,
     this.r,
     this.b, {
-    this.screen3 = true,
+    bool screen3 = true,
+    RoiReadMode? readMode,
     this.quad = const [],
-  });
+  }) : readMode =
+           readMode ??
+           (screen3 ? RoiReadMode.fixedThree : RoiReadMode.outerOnly);
   bool get valid =>
       device.trim().isNotEmpty &&
       [l, t, r, b].every((v) => v.isFinite && v >= 0 && v <= 1) &&
@@ -41,6 +48,7 @@ class Roi {
   Map<String, Object> toJson() => {
     'deviceId': device,
     'screen3': screen3,
+    if (readMode == RoiReadMode.autoInteger) 'readMode': 'autoInteger',
     'l': l,
     't': t,
     'r': r,
@@ -53,12 +61,16 @@ class Roi {
     (data['r'] as num).toDouble(),
     (data['b'] as num).toDouble(),
     screen3: data['screen3'] != false,
+    readMode: data['readMode'] == 'autoInteger'
+        ? RoiReadMode.autoInteger
+        : null,
     quad: [
       for (final xy in data['quad'] as List? ?? const [])
         ((xy[0] as num).toDouble(), (xy[1] as num).toDouble()),
     ],
   );
-  Roi rename(String name) => Roi(name, l, t, r, b, screen3: screen3);
+  Roi rename(String name) => Roi(name, l, t, r, b, readMode: readMode);
+  Roi withReadMode(RoiReadMode mode) => Roi(device, l, t, r, b, readMode: mode);
   Roi withScreen3(bool value) => Roi(device, l, t, r, b, screen3: value);
 }
 
@@ -81,17 +93,33 @@ Roi rotateRoi(Roi r, int turns) {
       },
   ];
   return switch (turns % 4) {
-    1 => Roi(r.device, 1 - r.b, r.l, 1 - r.t, r.r, screen3: r.screen3, quad: q),
+    1 => Roi(
+      r.device,
+      1 - r.b,
+      r.l,
+      1 - r.t,
+      r.r,
+      readMode: r.readMode,
+      quad: q,
+    ),
     2 => Roi(
       r.device,
       1 - r.r,
       1 - r.b,
       1 - r.l,
       1 - r.t,
-      screen3: r.screen3,
+      readMode: r.readMode,
       quad: q,
     ),
-    3 => Roi(r.device, r.t, 1 - r.r, r.b, 1 - r.l, screen3: r.screen3, quad: q),
+    3 => Roi(
+      r.device,
+      r.t,
+      1 - r.r,
+      r.b,
+      1 - r.l,
+      readMode: r.readMode,
+      quad: q,
+    ),
     _ => r,
   };
 }

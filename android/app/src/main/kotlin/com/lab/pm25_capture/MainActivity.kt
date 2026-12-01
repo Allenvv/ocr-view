@@ -56,6 +56,10 @@ class MainActivity : FlutterActivity() {
     private var rowGeometry: List<Long> = emptyList()
     private val nextLocate = mutableMapOf<String,Long>()
     private val searchOffset = mutableMapOf<String,Int>()
+    private data class IntegerLock(val outer:Map<*,*>,val fit:IntegerRow.Fit,var inner:Map<String,Any>,var misses:Int=0)
+    private val integers = mutableMapOf<String,IntegerLock>()
+    private fun autoInteger(roi:Map<*,*>) = roi["readMode"]=="autoInteger"
+    private fun fixedThree(roi:Map<*,*>) = !autoInteger(roi) && roi["screen3"]!=false
     private val rows = mutableMapOf<String,RowLock>()
 
     @Deprecated("Android document picker callback")
@@ -297,7 +301,7 @@ class MainActivity : FlutterActivity() {
         return mapOf("zoomRatio" to zoom?.zoomRatio, "minZoom" to zoom?.minZoomRatio, "maxZoom" to zoom?.maxZoomRatio,
             "textureId" to if (frame != null) texture?.id() else null,
             "width" to if (swap) canonicalHeight else canonicalWidth, "height" to if (swap) canonicalWidth else canonicalHeight,
-            "turns" to turns, "bufferTurns" to 0, "viewportSchemaVersion" to 2,
+            "turns" to turns, "analysisGeometry" to frame?.let { geometry(generation,poseEpoch,it,turns).joinToString(":") }, "bufferTurns" to 0, "viewportSchemaVersion" to 2,
             "analysisOutputWidth" to frame?.let { if (exchange) it.sourceHeight else it.sourceWidth },
             "analysisOutputHeight" to frame?.let { if (exchange) it.sourceWidth else it.sourceHeight },
             "previewWidth" to frame?.let { if (swap) canonicalHeight else canonicalWidth },
@@ -659,7 +663,7 @@ class MainActivity : FlutterActivity() {
             "frameArrivalAgeMs" to (sampledAt - frame.receivedNs) / 1_000_000,
             "sensorAgeMs" to if (frame.realtimeSensor) (sampledAt - frame.sensorTimeNs) / 1_000_000 else null,
             "sensorTimestampNs" to frame.sensorTimeNs.toString(),
-            "displayTurns" to turns, "canonicalWidth" to frame.uprightWidth, "canonicalHeight" to frame.uprightHeight)
+            "displayTurns" to turns, "analysisRotationDegrees" to frame.rotation, "canonicalWidth" to frame.uprightWidth, "canonicalHeight" to frame.uprightHeight)
     }
 
     private fun confirmedFrame(frame:LumaFrame):Boolean {
@@ -689,8 +693,10 @@ class MainActivity : FlutterActivity() {
         probeRunning = true
         worker.execute {
             val sample = runCatching {
-                val pose=if(roi["screen3"]!=false) RowPose.locate(frame.screenPixels(roi,turns,160)) else null
-                val straight=pose?.let { it.image.crop(it.hit.box) }
+                val pose=if(fixedThree(roi)) RowPose.locate(frame.screenPixels(roi,turns,160)) else null
+                val integer=if(autoInteger(roi)) IntegerRow.probe(frame.screenPixels(roi,turns,160,exact=true)) else null
+                val straight=integer?.crop() ?: pose?.let { it.image.crop(it.hit.box) }
+                val quad=integer?.quad() ?: pose?.let { it.pose.quad(it.hit.box,it.image) }
                 fun evaluate(enhanced: Boolean, corrected:ScreenPixels?=null): Map<String, Any> {
                     val start = SystemClock.elapsedRealtimeNanos()
                     val cpu = SystemClock.currentThreadTimeMillis()
@@ -703,8 +709,8 @@ class MainActivity : FlutterActivity() {
                 val enhanced = evaluate(true)
                 val png = frame.diagnosticCrop(roi, turns)
                 reading + mapOf("image" to png, "frame" to info, "timestampMs" to frame.timestamp,
-                    "outerOcr" to direct,"locationState" to if(pose!=null) "single_frame_probe" else "no_pose",
-                    "angleDegrees" to pose?.pose?.angle,"sourceQuad" to pose?.let { innerRegion(roi,turns,it.pose.quad(it.hit.box,it.image))["quad"] },
+                    "outerOcr" to direct,"locationState" to if(quad!=null) "single_frame_probe" else "no_pose",
+                    "angleDegrees" to (integer?.pose?.angle ?: pose?.pose?.angle),"sourceQuad" to quad?.let { innerRegion(roi,turns,it)["quad"] },
                     "bandBalance" to enhanced, "modelInitializationMs" to modelInitializationMs,
                     "modelSha256" to rec.sha256, "runtimeVersion" to "1.22.0")
             }
@@ -775,10 +781,16 @@ class MainActivity : FlutterActivity() {
             val now=SystemClock.elapsedRealtime()
             if (now>=deadline) break
             val id=outer["deviceId"] as String
-            if (outer["screen3"] == false || rows[id]?.outer == outer || now<(nextLocate[id] ?: 0)) continue
-            rows.remove(id)
+            val auto=autoInteger(outer)
+            if ((!auto && !fixedThree(outer)) || rows[id]?.outer == outer || integers[id]?.outer == outer || now<(nextLocate[id] ?: 0)) continue
+            rows.remove(id); integers.remove(id)
             nextLocate[id]=now+900
-            val images=frames.map { it.screenPixels(outer,turns,160) }
+            val images=frames.map { it.screenPixels(outer,turns,160,exact=auto) }
+            if(auto) {
+                val fit=IntegerRow.confirm(images) { SystemClock.elapsedRealtime()<deadline } ?: continue
+                integers[id]=IntegerLock(outer,fit,innerRegion(outer,turns,fit.quad()))
+                continue
+            }
             val offset=searchOffset[id] ?: 0
             val angles=RowPose.angles.drop(offset)+RowPose.angles.take(offset)
             val lock=RowPose.confirm(images,angles) { SystemClock.elapsedRealtime()<deadline }
@@ -803,7 +815,7 @@ class MainActivity : FlutterActivity() {
         }
         probeRunning=true
         worker.execute {
-            rows.clear(); nextLocate.clear(); searchOffset.clear()
+            rows.clear(); integers.clear(); nextLocate.clear(); searchOffset.clear()
             val key=geometry(token,epoch,first,turns)
             rowGeometry=key
             val frames=mutableListOf<LumaFrame>()
@@ -816,11 +828,11 @@ class MainActivity : FlutterActivity() {
                 else SystemClock.sleep(5)
             }
             locateRows(frames,rois,turns,SystemClock.elapsedRealtime()+1500)
-            val inner=rows.values.map { it.inner }
+            val inner=rows.values.map { it.inner }+integers.values.map { it.inner }
             runOnUiThread {
                 probeRunning=false
-                if (token!=generation || epoch!=poseEpoch || !locked) result.error("prepare_changed","定位期间相机、方向或锁定发生变化",null)
-                else result.success(mapOf("innerRois" to inner,"innerTurns" to turns))
+                if (token!=generation || epoch!=poseEpoch || turns!=currentDisplayTurns() || latest?.let { geometry(token,epoch,it,turns) }!=key || !locked) result.error("prepare_changed","定位期间相机、方向或锁定发生变化",null)
+                else result.success(mapOf("innerRois" to inner,"innerTurns" to turns,"innerGeometry" to key.joinToString(":")))
             }
         }
     }
@@ -856,8 +868,8 @@ class MainActivity : FlutterActivity() {
             val readings = mutableListOf<Map<String, Any>>()
             val validRois=rois.filterNotNull()
             val key=geometry(token,epoch,frame,turns)
-            if (rowGeometry!=key) { rows.clear(); nextLocate.clear(); searchOffset.clear(); rowGeometry=key }
-            val screenOnly=validRois.all { it["screen3"] != false }
+            if (rowGeometry!=key) { rows.clear(); integers.clear(); nextLocate.clear(); searchOffset.clear(); rowGeometry=key }
+            val screenOnly=validRois.all { fixedThree(it) }
             val frames=mutableListOf(frame)
             val frameCutoff=minOf(deadline,SystemClock.elapsedRealtime()+if(screenOnly) 120 else 220)
             for (gapMs in if(screenOnly) listOf(23L,42L) else listOf(47L,73L)) {
@@ -875,24 +887,29 @@ class MainActivity : FlutterActivity() {
                 frames.add(found)
             }
             val current=validRois.associateBy { it["deviceId"] as String }
-            for (id in (rows.keys+nextLocate.keys).toSet()) if (id !in current ||
-                (rows[id]?.let { it.outer!=current[id] } == true)) {
-                rows.remove(id); nextLocate.remove(id); searchOffset.remove(id)
+            for (id in (rows.keys+integers.keys+nextLocate.keys).toSet()) if (id !in current ||
+                (rows[id]?.let { it.outer!=current[id] } == true) || (integers[id]?.let { it.outer!=current[id] } == true)) {
+                rows.remove(id); integers.remove(id); nextLocate.remove(id); searchOffset.remove(id)
             }
             // On change or an unlocated ROI, retry only until the shared budget allows.
             locateRows(frames,validRois,turns,minOf(deadline,SystemClock.elapsedRealtime()+55))
             val roundTime=frames[frames.size/2].timestamp
             val evidenceKey=(args["evidenceKey"] as? String)?.takeIf { Regex("[0-9a-f]{32}").matches(it) }
             val slot=(args["scheduledAtMs"] as? Number)?.toLong()
+            val acceptedIntegers=mutableSetOf<String>()
             for ((roiIndex,region) in validRois.withIndex()) {
                 if (generation!=token || poseEpoch!=epoch) break
                 val id=region["deviceId"] as String
                 val remainingRois=validRois.size-roiIndex
                 val workLeft=(deadline-SystemClock.elapsedRealtime()-35).coerceAtLeast(0)
                 val roiEnd=SystemClock.elapsedRealtime()+workLeft/remainingRois
-                val strict=region["screen3"] != false
+                val strict=fixedThree(region)
+                val auto=autoInteger(region)
                 val row=rows[id]?.takeIf { it.outer==region }
-                val inner=if(strict) row?.inner else region
+                val integer=integers[id]?.takeIf { it.outer==region }
+                val inner=when { strict -> row?.inner; auto -> integer?.inner; else -> region }
+                val cropRegions=arrayOfNulls<Map<String,Any>>(frames.size)
+                val glyphCounts=IntArray(frames.size)
                 val rectified=arrayOfNulls<ScreenPixels>(frames.size)
                 val sourceQuad=arrayOfNulls<Any>(frames.size)
                 val frameReject=arrayOfNulls<String>(frames.size)
@@ -905,7 +922,7 @@ class MainActivity : FlutterActivity() {
                 var finalText=""
                 var reason:String?=null
                 var held=false
-                if (inner==null) reason="未在多个新帧确认完整三位数字行，将限频重试"
+                if (inner==null) reason=if(strict) "未在多个新帧确认完整三位数字行，将限频重试" else "未在多个新帧确认数字行，将限频重试"
                 else if (workLeft<25) reason="本 ROI 采样预算不足，未执行推理"
                 else {
                     val shapes=if(strict && row!=null) frames.mapIndexed { index,source ->
@@ -918,6 +935,20 @@ class MainActivity : FlutterActivity() {
                         if(hit==null) frameReject[index]="locked_crop_incomplete_or_shifted"
                         hit?.let { p to lock.pose.relativeHit(it,lock.box) }
                     } else emptyList()
+                    if(integer!=null) {
+                        for((i,source) in frames.withIndex()) {
+                            val fit=IntegerRow.observe(source.screenPixels(region,turns,160,exact=true),integer.fit.pose)
+                                ?.takeIf { IntegerRow.sameRow(integer.fit,it) }
+                            if(fit==null) { frameReject[i]="integer_row_incomplete_or_shifted"; continue }
+                            val cropRegion=innerRegion(region,turns,fit.quad())
+                            cropRegions[i]=cropRegion
+                            sourceQuad[i]=cropRegion["quad"]
+                            rectified[i]=fit.crop()
+                            glyphCounts[i]=fit.digits
+                        }
+                        integer.misses=if(rectified.all { it==null }) integer.misses+1 else 0
+                        if(integer.misses>=2) integers.remove(id)
+                    }
                     if (strict && row!=null) {
                         row.misses=if(shapes.all { it==null }) row.misses+1 else 0
                         if(row.misses>=2) {
@@ -929,13 +960,13 @@ class MainActivity : FlutterActivity() {
                     val signal=shapes.map { fit -> fit?.let { (pix,hit)-> hit.digits.indices.map { DigitRow.oneOrSeven(pix.w,pix.h,pix.rgb,hit,it) } } }
                     val segments=shapes.map { fit -> fit?.let { (pix,hit) -> DigitRow.decodeSegments(pix.w,pix.h,pix.rgb,hit) } }
                     segmentTexts=segments
-                    val order=if(strict) frames.indices.filter { shapes[it]!=null }.sortedWith(compareByDescending<Int> { segments[it]!=null }.thenByDescending { shapes[it]!!.second.score }) else frames.indices.toList()
+                    val order=if(strict) frames.indices.filter { shapes[it]!=null }.sortedWith(compareByDescending<Int> { segments[it]!=null }.thenByDescending { shapes[it]!!.second.score }) else if(auto) frames.indices.filter { rectified[it]!=null } else frames.indices.toList()
                     for (i in order) {
                         val left=roiEnd-SystemClock.elapsedRealtime()
                         if (left < 20 || (candidate.any { it["skipped"]!=true } && left < 75)) break
                         val tick=SystemClock.elapsedRealtimeNanos()
                         val tap:((ScreenPixels)->Unit)?=if(evidenceKey!=null && slot!=null) ({ inputPng[i]=it }) else null
-                        val raw=rec.recognize(frames[i],inner,turns,evidence=tap,rectified=rectified[i])
+                        val raw=rec.recognize(frames[i],cropRegions[i] ?: inner,turns,evidence=tap,rectified=rectified[i])
                         frameMillis[i]=(SystemClock.elapsedRealtimeNanos()-tick)/1_000_000
                         candidate[i]=raw
                         if(!strict) continue
@@ -958,18 +989,29 @@ class MainActivity : FlutterActivity() {
                     }
                     if (strict && pick<0 && reason==null) { held=true; reason="当前周期没有拍到完整数字行" }
                     if(!strict) {
-                        val decoded=ScreenReadConsensus.decide(candidate.map { row ->
-                            ScreenReadConsensus.Candidate(row["text"] as String,(row["confidence"] as Number).toDouble(),row["error"]==null && row["skipped"]!=true)
+                        val decoded=ScreenReadConsensus.decide(candidate.mapIndexed { i,row ->
+                            val text=row["text"] as String
+                            val shapeOk=!auto || IntegerRow.accepts(text,glyphCounts[i])
+                            if(!shapeOk && row["skipped"]!=true) frameReject[i]="ocr_digit_count_mismatch"
+                            ScreenReadConsensus.Candidate(text,(row["confidence"] as Number).toDouble(),row["error"]==null && row["skipped"]!=true && shapeOk)
                         },low)
                         pick=decoded.winner; reason=decoded.reason
-                        if(pick>=0) finalText=candidate[pick]["text"] as String
+                        if(pick>=0) {
+                            finalText=candidate[pick]["text"] as String
+                            cropRegions[pick]?.let { if(integer!=null) { integer.inner=it; acceptedIntegers.add(id) } }
+                        } else if(auto) {
+                            held=true
+                            if(rectified.all { it==null }) reason="当前周期没有拍到完整数字行"
+                        }
                     }
                 }
+                val selectedInner=if(auto) cropRegions.getOrNull(pick) else inner
+                val location=when { inner==null -> "unlocated"; strict -> "locked"; auto -> "integer_row"; else -> "outer_only" }
                 val attempts=frames.indices.map { i ->
                     val info=frameInfo[i]+mapOf("index" to i,"adopted" to (i==pick),"ocrMs" to frameMillis[i],
                         "text" to candidate[i]["text"],"confidence" to candidate[i]["confidence"],
                         "segmentText" to segmentTexts.getOrNull(i),
-                        "angleDegrees" to row?.lock?.pose?.angle,"sourceQuad" to sourceQuad[i],"transform" to row?.lock?.pose?.kind,
+                        "angleDegrees" to (row?.lock?.pose?.angle ?: integer?.fit?.pose?.angle),"glyphCount" to glyphCounts[i].takeIf { it>0 },"sourceQuad" to sourceQuad[i],"transform" to (row?.lock?.pose?.kind ?: integer?.fit?.pose?.kind),
                         "rejectReason" to (frameReject[i] ?: when {
                             inner==null -> "pose_not_confirmed"
                             candidate[i]["skipped"]==true -> "not_selected_for_inference_or_budget"
@@ -981,7 +1023,7 @@ class MainActivity : FlutterActivity() {
                     if(evidenceKey!=null && slot!=null) {
                         val modelImage=inputPng[i]
                         val ref=evidence.queue(evidenceKey,slot,roiIndex+1,i,info+mapOf("device" to id,"scheduledAtMs" to slot,
-                            "outerRoi" to region,"innerRoi" to inner,"locationState" to if(inner==null) "unlocated" else if(strict) "locked" else "outer_only",
+                            "outerRoi" to region,"innerRoi" to (cropRegions[i] ?: selectedInner),"locationState" to location,
                             "finalText" to finalText,"finalReason" to reason)) {
                             val source=frames[i]; source.screenPixels(region,turns,maxOf(source.uprightWidth,source.uprightHeight),exact=true).let { Triple(it,rectified[i],modelImage) }
                         }
@@ -993,22 +1035,22 @@ class MainActivity : FlutterActivity() {
                 val base= mapOf("deviceId" to id,"text" to if(pick>=0) finalText else
                     (candidate.firstOrNull { it["skipped"]!=true }?.get("text") as? String ?: ""),
                     "confidence" to if(pick>=0) candidate[pick].getValue("confidence") else 0.0,
-                    "diagnostics" to mapOf("ocrPipeline" to SCREEN_PIPELINE,"outerRoi" to region,"innerRoi" to inner,
-                        "locationState" to if(inner==null) "unlocated" else if(strict) "locked" else "outer_only",
+                    "diagnostics" to mapOf("ocrPipeline" to SCREEN_PIPELINE,"outerRoi" to region,"innerRoi" to selectedInner,
+                        "locationState" to location,
                         "holdForReview" to (held && pick<0),"candidates" to attempts,"selectedIndex" to pick))
                 val reading=if(pick<0) base+("error" to (reason ?: "采样预算不足")) else base
                 readings.add(if(snapshot && pick<0) reading+(frame.snapshot(region,turns)?.let { mapOf("snapshot" to it) } ?: emptyMap()) else reading)
             }
-            val innerRows=rows.values.map { it.inner }
+            val innerRows=rows.values.map { it.inner }+integers.values.filter { it.outer["deviceId"] in acceptedIntegers }.map { it.inner }
             runOnUiThread {
                 probeRunning = false
                 if (generation == token) lastSampleSensorNs = frames.last().sensorTimeNs
                 when {
                     generation != token || !freshFrame() -> result.error("camera_lost", "相机会话已失效", null)
-                    poseEpoch != epoch || turns != currentDisplayTurns() -> result.error("orientation_changed", "采样期间方向变化，丢弃本轮", null)
+                    poseEpoch != epoch || turns != currentDisplayTurns() || latest?.let { geometry(token,epoch,it,turns) }!=key -> result.error("orientation_changed", "采样期间分析方向或裁切变化，丢弃本轮", null)
                     !locked -> result.error("lock_lost", "采样期间 AF/AE 锁定失效", null)
                     readings.size != rois.size -> result.error("sample_incomplete", "采样未完成", null)
-                    else -> result.success(mapOf("timestampMs" to roundTime, "readings" to readings,"innerRois" to innerRows,"innerTurns" to turns))
+                    else -> result.success(mapOf("timestampMs" to roundTime, "readings" to readings,"innerRois" to innerRows,"innerTurns" to turns,"innerGeometry" to key.joinToString(":")))
                 }
             }
         }

@@ -148,6 +148,12 @@ void main() {
   );
 
   test('screen format survives JSON and canonical rotation', () {
+    final auto = roi.withReadMode(RoiReadMode.autoInteger);
+    expect(Roi.fromJson(auto.toJson()).readMode, RoiReadMode.autoInteger);
+    expect(Roi.fromJson(roi.toJson()).readMode, RoiReadMode.fixedThree);
+    expect(rotateRoi(auto, 3).readMode, RoiReadMode.autoInteger);
+    expect(auto.rename('changed').readMode, RoiReadMode.autoInteger);
+    expect(auto.usesInner, isTrue);
     final generic = roi.withScreen3(false);
     expect(Roi.fromJson(generic.toJson()).screen3, isFalse);
     expect(rotateRoi(generic, 1).screen3, isFalse);
