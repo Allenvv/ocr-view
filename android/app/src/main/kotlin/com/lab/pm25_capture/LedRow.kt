@@ -77,15 +77,21 @@ internal object LedRow {
         return out
     }
 
-    fun locate(p:ScreenPixels, mask:Mask, angle:Int):IntegerRow.Fit? {
+    fun locate(p:ScreenPixels, mask:Mask, angle:Int, expected:List<Pair<Double,Double>>?=null):IntegerRow.Fit? {
         val (w,h)=p
         val inverse=RowPose(-angle); val pose=RowPose(angle)
         // Project ink into expanded row coordinates; never rotate a clipped canvas.
         val pad=max(w,h)/2+2; val cols=w+2*pad; val rows=h+2*pad
-        val us=IntArray(mask.points.size); val vs=IntArray(mask.points.size); val yCount=IntArray(rows)
+        val limits=expected?.map { (x,y) -> inverse.x(x*w,y*h,w,h) to inverse.y(x*w,y*h,w,h) }?.let { q ->
+            val t=q.minOf { it.second }; val b=q.maxOf { it.second }; val margin=(b-t)*.20
+            doubleArrayOf(q.minOf { it.first }-margin,t-margin,q.maxOf { it.first }+margin,b+margin)
+        }
+        val us=IntArray(mask.points.size); val vs=IntArray(mask.points.size) { -1 }; val yCount=IntArray(rows)
         for((j,i) in mask.points.withIndex()) {
             val x=i%w+.5; val y=i/w+.5
-            val u=floor(inverse.x(x,y,w,h)).toInt()+pad; val v=floor(inverse.y(x,y,w,h)).toInt()+pad
+            val rx=inverse.x(x,y,w,h); val ry=inverse.y(x,y,w,h)
+            if(limits!=null && (rx<limits[0] || rx>limits[2] || ry<limits[1] || ry>limits[3])) continue
+            val u=floor(rx).toInt()+pad; val v=floor(ry).toInt()+pad
             us[j]=u; vs[j]=v; yCount[v]++
         }
         var best:IntegerRow.Fit?=null

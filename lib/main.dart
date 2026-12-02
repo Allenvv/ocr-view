@@ -467,6 +467,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
   bool adjusting = false, sendingExposure = false, sendingZoom = false;
   double? pinchBase, wantedZoom;
   int? wantedExposure;
+  int? wantedShutterStep;
   final Map<String, List<Roi>> lensDrafts = {};
   bool lensReview = false;
   bool traceField = hardwareValidation;
@@ -485,6 +486,14 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
   };
   Offset? focusPoint;
   bool? focusSuccess;
+  Offset? get heldFocusPoint {
+    final state = camera;
+    if (state?.focusHeld != true) return null;
+    final x = state!.data['focusHoldX'];
+    final y = state.data['focusHoldY'];
+    return x is num && y is num ? Offset(x.toDouble(), y.toDouble()) : null;
+  }
+
   int? get exposureIndex =>
       wantedExposure ?? camera?.data['exposureIndex'] as int?;
 
@@ -533,7 +542,9 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
     source = current;
     adjusting = false;
     wantedExposure = null;
+    wantedShutterStep = null;
     focusPoint = null;
+    focusSuccess = null;
     final previousLens = camera?.data['lensId'];
     camera = await current.open();
     final newLens = camera?.data['lensId'];
@@ -569,6 +580,11 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
               !sendingZoom &&
               (next.previewDescription != camera?.previewDescription ||
                   next.data['aeState'] != camera?.data['aeState'] ||
+                  next.focusHeld != camera?.focusHeld ||
+                  next.manualShutterNs != camera?.manualShutterNs ||
+                  (adjusting &&
+                      next.appliedShutterNs != camera?.appliedShutterNs) ||
+                  next.shutterStepsNs.length != camera?.shutterStepsNs.length ||
                   next.data['zoomRatio'] != camera?.data['zoomRatio'] ||
                   next.data['fixed30Reported'] !=
                       camera?.data['fixed30Reported'] ||
@@ -1166,6 +1182,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
               ),
             if (camera?.data['antiBanding'] case final int mode)
               Text('防条带：${antiBandingName(mode)}（相机回报）'),
+            if (camera?.focusHeld == true) const Text('已锁定手选对焦点'),
             if ((camera?.data['lockedExposureNs'], camera?.data['lockedIso'])
                 case (final int shutter, final int iso))
               Text(
@@ -1518,7 +1535,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
       focusSuccess = null;
       try {
         camera = await input.focusAt(point.dx, point.dy);
-        focusSuccess = true;
+        focusSuccess = camera?.focusHeld == true ? true : null;
       } catch (_) {
         focusSuccess = false;
         rethrow;
@@ -1548,6 +1565,43 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
       if (mounted) {
         setState(() {
           wantedExposure = null;
+          sendingExposure = false;
+        });
+      }
+    }
+  }
+
+  Future<void> changeShutter(int step, List<int> steps) async {
+    final input = source;
+    if (input is! NativeSource ||
+        !adjusting ||
+        busy ||
+        sendingZoom ||
+        (sendingExposure && wantedShutterStep == null)) {
+      return;
+    }
+    setState(() => wantedShutterStep = step);
+    if (sendingExposure) return;
+    setState(() => sendingExposure = true);
+    try {
+      while (mounted && source == input && wantedShutterStep != null) {
+        final next = wantedShutterStep!;
+        final exposure = next == 0 ? null : steps[next - 1];
+        final state = camera?.manualShutterNs == exposure
+            ? camera
+            : await input.shutter(exposure);
+        if (!mounted || source != input) return;
+        setState(() {
+          camera = state;
+          if (wantedShutterStep == next) wantedShutterStep = null;
+        });
+      }
+    } catch (e) {
+      if (mounted && source == input) notice(context, '快门调整失败：$e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          wantedShutterStep = null;
           sendingExposure = false;
         });
       }
@@ -1739,6 +1793,47 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
     );
   }
 
+  Widget shutterSlider() {
+    final steps = camera?.shutterStepsNs ?? const <int>[];
+    final manual = camera?.manualShutterNs;
+    final applied = camera?.appliedShutterNs;
+    String ms(int ns) => '${(ns / 1000000).toStringAsFixed(2)} ms';
+    final label = manual == null
+        ? (applied == null ? '自动快门' : '自动快门 · ${ms(applied)}')
+        : (applied == null ? '手动快门 · 等待回报' : '手动快门 · ${ms(applied)}');
+    if (steps.isEmpty) {
+      return Text('$label（不支持手动）', style: const TextStyle(fontSize: 11));
+    }
+    final step = (wantedShutterStep ?? steps.indexOf(manual ?? -1) + 1).clamp(
+      0,
+      steps.length,
+    );
+    String stepLabel(int i) => i == 0 ? '自动' : ms(steps[i - 1]);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(label, style: const TextStyle(fontSize: 12)),
+        if (wantedShutterStep != null)
+          Text('应用 ${stepLabel(step)}…', style: const TextStyle(fontSize: 11)),
+        Slider(
+          value: step.toDouble(),
+          max: steps.length.toDouble(),
+          divisions: steps.length,
+          label: stepLabel(step),
+          semanticFormatterCallback: (v) => '快门 ${stepLabel(v.round())}',
+          onChanged:
+              busy ||
+                  sendingZoom ||
+                  applied == null ||
+                  (sendingExposure && wantedShutterStep == null)
+              ? null
+              : (v) => unawaited(changeShutter(v.round(), steps)),
+        ),
+        const Text('左端自动 · 向右延长快门', style: TextStyle(fontSize: 11)),
+      ],
+    );
+  }
+
   Widget exposureSlider() {
     final min = camera?.data['exposureMin'] as int?;
     final max = camera?.data['exposureMax'] as int?;
@@ -1803,7 +1898,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
           ? '真实采集未就绪 · 缺少验收'
           : '真实采集未就绪 · 查看原因';
       final hint = adjusting
-          ? (canZoom ? '双指变焦 · 点按对焦 · 侧边调曝光' : '点按对焦 · 侧边调曝光 · 当前镜头不支持变焦')
+          ? (canZoom ? '双指变焦 · 点按锁焦 · 侧边调快门' : '点按锁焦 · 侧边调快门')
           : '只框目标数字和小数点；有条纹或反光时微调拍摄角度';
       Widget panel(Widget child) => Material(
         color: const Color(0xeefafcfc),
@@ -1915,8 +2010,10 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
               onZoom: adjusting && !busy && canZoom
                   ? (scale) => unawaited(zoomPreview(scale))
                   : null,
-              focusPoint: adjusting ? focusPoint : null,
-              focusSuccess: focusSuccess,
+              focusPoint: adjusting
+                  ? heldFocusPoint ?? (focusSuccess == true ? null : focusPoint)
+                  : null,
+              focusSuccess: heldFocusPoint != null ? true : focusSuccess,
               onChange: busy || adjusting || (!demo && camera?.texture == null)
                   ? null
                   : (i, r) {
@@ -1944,22 +2041,47 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
               Align(
                 alignment: Alignment.centerRight,
                 child: SafeArea(
-                  child: panel(
-                    Padding(
-                      padding: const EdgeInsets.all(6),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          lensSelector(),
-                          if (cameraZoom case final ratio?)
-                            Text(
-                              '倍率 ${ratio.toStringAsFixed(2)}×',
-                              style: const TextStyle(fontSize: 11),
-                            ),
-                          const SizedBox(height: 6),
-                          antiBandingSelector(),
-                          exposureSlider(),
-                        ],
+                  child: SizedBox(
+                    width: Platform.isAndroid
+                        ? (box.maxWidth * .48).clamp(148.0, 232.0)
+                        : null,
+                    child: panel(
+                      ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxHeight: box.maxHeight * .66,
+                        ),
+                        child: SingleChildScrollView(
+                          padding: const EdgeInsets.all(6),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              lensSelector(),
+                              if (cameraZoom case final ratio?)
+                                Text(
+                                  '倍率 ${ratio.toStringAsFixed(2)}×',
+                                  style: const TextStyle(fontSize: 11),
+                                ),
+                              if (Platform.isAndroid) ...[
+                                Text(
+                                  camera?.focusHeld == true
+                                      ? '对焦已锁定'
+                                      : '点按画面锁定对焦',
+                                  style: const TextStyle(fontSize: 11),
+                                ),
+                                shutterSlider(),
+                              ],
+                              if (camera?.manualShutterNs == null) ...[
+                                const SizedBox(height: 6),
+                                antiBandingSelector(),
+                                exposureSlider(),
+                              ] else
+                                const Text(
+                                  '自动曝光补偿 / 防条带已停用',
+                                  style: TextStyle(fontSize: 11),
+                                ),
+                            ],
+                          ),
+                        ),
                       ),
                     ),
                   ),

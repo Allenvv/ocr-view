@@ -1,7 +1,7 @@
 name: pm25_capture
 description: Offline laboratory screen reading capture.
 publish_to: none
-version: 0.4.11+15
+version: 0.4.12+16
 environment:
   sdk: '>=3.11.0 <4.0.0'
 dependencies:

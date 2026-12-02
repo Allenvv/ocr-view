@@ -145,6 +145,44 @@ internal object IntegerRow {
         return best
     }
 
+    data class TrackedFrame(val fit:Fit?,val recovered:Boolean=false)
+
+    fun trackRound(frames:List<ScreenPixels>,anchor:Fit,withinBudget:()->Boolean):List<TrackedFrame> {
+        // Track normally first; a new digit count is allowed when it appears consistently.
+        val tracked=frames.map { TrackedFrame(follow(it,anchor,withinBudget)) }
+        if(anchor.led || anchor.digits!=3) return tracked
+        val budgetAnchor=tracked.firstNotNullOfOrNull { it.fit?.takeIf { f -> f.digits==3 } } ?: anchor
+        return tracked.mapIndexed { i,item ->
+            val fit=item.fit
+            if(fit!=null && !looksTruncated(fit,budgetAnchor)) item
+            else recoverThree(frames[i],budgetAnchor,withinBudget)?.let { TrackedFrame(it,true) } ?: item
+        }
+    }
+
+    /** Recover a disconnected three-glyph frame only near a confirmed full-row reference. */
+    fun recoverThree(source:ScreenPixels,anchor:Fit,withinBudget:()->Boolean):Fit? {
+        if(anchor.digits!=3 || !withinBudget()) return null
+        val mask=LedRow.mask(source) ?: return null
+        val quad=anchor.quad()
+        var best:Fit?=null
+        for(delta in listOf(0,-4,4,-8,8)) {
+            if(!withinBudget()) break
+            val fit=LedRow.locate(source,mask,anchor.pose.angle+delta,quad) ?: continue
+            if(!sameRow(anchor,fit) || !sameLedExtent(anchor,fit) || !sameLedExtent(fit,anchor)) continue
+            if(fit.score>(best?.score ?: Double.NEGATIVE_INFINITY)) best=fit
+        }
+        return best
+    }
+
+    /** A shorter row aligned with the right edge of wider same-cycle ink may be a dropped leading digit. */
+    fun looksTruncated(short:Fit,wide:Fit):Boolean {
+        if(short.digits>=wide.digits || !sameRow(short,wide)) return false
+        val inverse=RowPose(-wide.pose.angle); val p=wide.raster
+        fun extent(f:Fit)=f.quad().map { (x,y) -> inverse.x(x*p.w,y*p.h,p.w,p.h) }
+        val a=extent(short); val b=extent(wide); val pitch=(b.max()-b.min())/wide.digits
+        return b.max()-a.max() in -pitch*.55..pitch*.55 && a.min()-b.min()>=pitch*.45
+    }
+
     fun probe(source:ScreenPixels,led:Boolean=false):Fit? {
         if(led) {
             val mask=LedRow.mask(source) ?: return null

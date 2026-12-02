@@ -32,6 +32,11 @@ class CameraState {
   }
 
   int get bufferTurns => data['bufferTurns'] as int? ?? 0;
+  int? get appliedShutterNs => data['appliedShutterNs'] as int?;
+  int? get manualShutterNs => data['manualShutterNs'] as int?;
+  List<int> get shutterStepsNs =>
+      (data['shutterStepsNs'] as List?)?.whereType<int>().toList() ?? const [];
+  bool get focusHeld => data['focusHeld'] == true;
   List<num>? get crop => (data['crop'] as List?)?.cast<num>();
   List<String> blockers(List<Roi> rois, int period) {
     final isDemo = data['mode'] == 'demo';
@@ -133,6 +138,9 @@ class NativeSource implements CaptureSource {
 
   Future<CameraState> antiBanding(int mode) =>
       _call('antiBanding', {'mode': mode});
+
+  Future<CameraState> shutter(int? exposureNs) =>
+      _call('shutter', {'sessionId': _sessionId, 'exposureNs': exposureNs});
 
   String? evidenceKey;
   int? scheduledAt;

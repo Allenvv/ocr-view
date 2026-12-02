@@ -26,6 +26,43 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test(
+    'shutter uses the active camera session and null restores auto',
+    () async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final calls = <MethodCall>[];
+      messenger.setMockMethodCallHandler(NativeSource.channel, (call) async {
+        calls.add(call);
+        if (call.method == 'open') return {'sessionId': 42};
+        final requested = call.arguments['exposureNs'];
+        return {
+          'shutterStepsNs': [5000000, 10000000, 20000000],
+          'manualShutterNs': requested,
+          'appliedShutterNs': requested == null ? 8300000 : 9980000,
+          'focusHeld': true,
+        };
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(NativeSource.channel, null),
+      );
+      final source = NativeSource();
+      await source.open();
+      final manual = await source.shutter(10000000);
+      expect(calls.last.method, 'shutter');
+      expect(calls.last.arguments, {'sessionId': 42, 'exposureNs': 10000000});
+      expect(manual.shutterStepsNs, [5000000, 10000000, 20000000]);
+      expect(manual.manualShutterNs, 10000000);
+      expect(manual.appliedShutterNs, 9980000);
+      expect(manual.focusHeld, isTrue);
+      final auto = await source.shutter(null);
+      expect(calls.last.arguments, {'sessionId': 42, 'exposureNs': null});
+      expect(auto.manualShutterNs, isNull);
+      expect(auto.appliedShutterNs, 8300000);
+      expect(const CameraState({}).shutterStepsNs, isEmpty);
+    },
+  );
+
+  test(
     'segmented three-digit ROI round-trips without replacing legacy mode',
     () {
       const roi = Roi('DEV01', .1, .2, .4, .5, readMode: RoiReadMode.ledThree);

@@ -89,14 +89,23 @@ class MainActivity : FlutterActivity() {
     @Volatile private var af: Int? = null
     @Volatile private var ae: Int? = null
     private data class Shutter(val exposureNs: Long, val iso: Int)
-    private data class LockedCapture(val timestamp: Long, val shutter: Shutter)
+    private data class LockedCapture(val timestamp: Long, val shutter: Shutter, val aeMode: Int?) {
+        val manual get() = aeMode == CaptureResult.CONTROL_AE_MODE_OFF
+    }
+    private data class ShutterLimits(val steps: List<Long>, val minIso: Int, val maxIso: Int)
+    private var shutterLimits: ShutterLimits? = null
+    @Volatile private var sensorExposure: LockedCapture? = null
+    @Volatile private var manualShutter: Long? = null
+    private var automaticExposure: Shutter? = null
+    @Volatile private var heldFocus: Pair<Double, Double>? = null
     @Volatile private var reportedLockedCapture: LockedCapture? = null
     @Volatile private var verifiedShutter: Shutter? = null
     @Volatile private var tuned = false
     private var tuning = false
     private var tuneGeneration = 0
     private val locked get() = tuned && verifiedShutter != null && verifiedShutter == reportedLockedCapture?.shutter &&
-        af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED && ae == CaptureResult.CONTROL_AE_STATE_LOCKED
+        af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED &&
+        (if (manualShutter != null) reportedLockedCapture?.manual == true else ae == CaptureResult.CONTROL_AE_STATE_LOCKED)
     private val profiles by lazy {
         runCatching { JSONArray(assets.open("accepted-profiles.json").bufferedReader().use { it.readText() }) }.getOrElse { JSONArray() }
     }
@@ -246,6 +255,7 @@ class MainActivity : FlutterActivity() {
                 }
                 "zoom" -> zoomCamera(call.arguments as? Map<*, *>, result)
                 "focusAt" -> adjustCamera(call.arguments as? Map<*, *>, false, result)
+                "shutter" -> adjustShutter(call.arguments as? Map<*, *>, result)
                 "exposure" -> adjustCamera(call.arguments as? Map<*, *>, true, result)
                 "antiBanding" -> adjustCamera(call.arguments as? Map<*, *>, false, result, antiBandingOnly=true)
                 "tune" -> tune(call.arguments as? Map<*, *>, result)
@@ -329,6 +339,10 @@ class MainActivity : FlutterActivity() {
             "sessionId" to generation, "afState" to af, "aeState" to ae, "locked" to locked,
             "lockedExposureNs" to verifiedShutter?.takeIf { locked }?.exposureNs,
             "lockedIso" to verifiedShutter?.takeIf { locked }?.iso,
+            "shutterStepsNs" to shutterLimits?.steps?.takeIf { sensorExposure?.aeMode!=null }, "manualShutterNs" to manualShutter,
+            "appliedShutterNs" to sensorExposure?.takeIf { it.manual==(manualShutter!=null) }?.shutter?.exposureNs,
+            "focusHoldX" to heldFocus?.first, "focusHoldY" to heldFocus?.second,
+            "focusHeld" to (heldFocus!=null && af==CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED),
             "cameraId" to activeLens?.key,
             "fingerprint" to android.os.Build.FINGERPRINT, "analysisWidth" to latest?.uprightWidth, "analysisHeight" to latest?.uprightHeight,
             "platform" to "Android CameraX", "device" to android.os.Build.MODEL,
@@ -397,6 +411,19 @@ class MainActivity : FlutterActivity() {
                     ?: controls.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
                 fixed30Requested = modes?.contains(fixed30) == true
                 if (fixed30Requested) interop.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fixed30)
+                val sensor = streamCharacteristics ?: runCatching {
+                    (getSystemService(CAMERA_SERVICE) as android.hardware.camera2.CameraManager)
+                        .getCameraCharacteristics(controls.cameraId)
+                }.getOrNull()
+                val durations = sensor?.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+                val sensitivities = sensor?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+                val manual = sensor?.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                    ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)==true
+                shutterLimits = if(manual && durations!=null && sensitivities!=null) {
+                    val steps=listOf(2.0,3.0,4.0,5.0,6.25,7.5,8.33,10.0,12.5,15.0,16.67,20.0,25.0,30.0)
+                        .map { (it*1_000_000).toLong() }.filter { durations.contains(it) }
+                    if(steps.size>=2) ShutterLimits(steps,sensitivities.lower,sensitivities.upper) else null
+                } else null
                 val physicalConfirmed = java.util.concurrent.atomic.AtomicBoolean(target.physical == null)
                 val logicalModes=controls.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)
                 val physicalModes=streamCharacteristics?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)
@@ -416,6 +443,8 @@ class MainActivity : FlutterActivity() {
                                 frameExposure[time] = mapOf(
                                     "exposureNs" to metadata.get(CaptureResult.SENSOR_EXPOSURE_TIME),
                                     "iso" to metadata.get(CaptureResult.SENSOR_SENSITIVITY),
+                                    "aeMode" to metadata.get(CaptureResult.CONTROL_AE_MODE),
+                                    "requestedShutterNs" to manualShutter,
                                     "exposureIndex" to metadata.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION),
                                     "requestedAntiBanding" to request.get(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE),
                                     "antiBanding" to metadata.get(CaptureResult.CONTROL_AE_ANTIBANDING_MODE))
@@ -429,10 +458,16 @@ class MainActivity : FlutterActivity() {
                         val time=metadata.get(CaptureResult.SENSOR_TIMESTAMP)
                         val exposure=metadata.get(CaptureResult.SENSOR_EXPOSURE_TIME)
                         val iso=metadata.get(CaptureResult.SENSOR_SENSITIVITY)
-                        if(af==CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED && ae==CaptureResult.CONTROL_AE_STATE_LOCKED &&
-                            time!=null && exposure!=null && exposure>0 && iso!=null && iso>0) {
-                            reportedLockedCapture=LockedCapture(time,Shutter(exposure,iso))
-                        } else reportedLockedCapture=null
+                        val aeMode=metadata.get(CaptureResult.CONTROL_AE_MODE)
+                        val observed=if(time!=null && exposure!=null && exposure>0 && iso!=null && iso>0)
+                            LockedCapture(time,Shutter(exposure,iso),aeMode) else null
+                        sensorExposure=observed
+                        val requestShutter=manualShutter
+                        reportedLockedCapture=observed?.takeIf {
+                            af==CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED &&
+                                (if (requestShutter!=null) it.manual && matchesShutter(it.shutter,requestShutter) else
+                                    !it.manual && ae==CaptureResult.CONTROL_AE_STATE_LOCKED)
+                        }
                         if (tuned && !locked) tuned = false
                     }
                 })
@@ -527,13 +562,87 @@ class MainActivity : FlutterActivity() {
     }
 
     @Suppress("DEPRECATION")
-    private fun meteringAction(u: Double, v: Double, hold: Boolean): FocusMeteringAction {
+    private fun meteringAction(u: Double, v: Double, hold: Boolean, focusOnly: Boolean=false): FocusMeteringAction {
         require(u in 0.0..1.0 && v in 0.0..1.0) { "对焦点越界" }
         val frame = requireNotNull(latest) { "相机还没有可用图像" }
         val point = SurfaceOrientedMeteringPointFactory(1f, 1f, requireNotNull(analysisUseCase))
             .createPoint(frame.fullFrameX(u, v).toFloat(), frame.fullFrameY(u, v).toFloat())
-        return FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+        return FocusMeteringAction.Builder(point, if(focusOnly) FocusMeteringAction.FLAG_AF else FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
             .apply { if (hold) disableAutoCancel() }.build()
+    }
+
+    private fun matchesShutter(shutter:Shutter, requested:Long) =
+        kotlin.math.abs(shutter.exposureNs-requested)<=maxOf(150_000L,requested/25)
+
+    /** Camera preview applies a real shutter, not an EV adjustment or an OCR post-filter. */
+    private fun adjustShutter(args:Map<*,*>?,result:MethodChannel.Result) {
+        val camera=boundCamera
+        val limits=shutterLimits
+        val before=sensorExposure
+        if(camera==null || limits==null || before==null || args?.get("sessionId")!=generation || !freshFrame()) {
+            result.error("shutter_unavailable","此镜头尚未就绪或不支持手动快门",null); return
+        }
+        if(captureFrozen || tuning || adjustingCamera || zoomInFlight || probeRunning) {
+            result.error("busy","请等待相机完成当前操作",null); return
+        }
+        val requested=(args["exposureNs"] as? Number)?.toLong()
+        if(requested!=null && requested !in limits.steps) { result.error("shutter_range","快门档位无效",null); return }
+        val token=generation
+        val executor=ContextCompat.getMainExecutor(this)
+        val control=Camera2CameraControl.from(camera.cameraControl)
+        val previous=manualShutter
+        // Keep one brightness reference throughout the sweep; ISO cannot walk at each step.
+        val reference=automaticExposure ?: before.shutter
+        fun request(ns:Long?) = control.setCaptureRequestOptions(CaptureRequestOptions.Builder()
+            .apply { requestedAntiBanding?.let { setCaptureRequestOption(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,it) } }
+            .setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK,false)
+            .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE,
+                if(ns==null) CaptureRequest.CONTROL_AE_MODE_ON else CaptureRequest.CONTROL_AE_MODE_OFF)
+            .apply { if(ns!=null) {
+                setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME,ns)
+                setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY,
+                    (reference.exposureNs*reference.iso.toDouble()/ns).toInt().coerceIn(limits.minIso,limits.maxIso))
+            } }.build())
+        adjustingCamera=true
+        tuned=false
+        verifiedShutter=null
+        fun apply(ns:Long?, done:(Boolean)->Unit) {
+            val prior=sensorExposure?.timestamp ?: before.timestamp
+            val future=runCatching { request(ns) }.getOrElse { done(false); return }
+            future.addListener({
+                if(token!=generation) result.error("camera_lost","相机会话已改变",null)
+                else if(runCatching { future.get() }.isFailure) done(false)
+                else {
+                    val end=SystemClock.elapsedRealtime()+700
+                    handler.post(object:Runnable {
+                        override fun run() {
+                            val now=sensorExposure
+                            when {
+                                token!=generation -> result.error("camera_lost","相机会话已改变",null)
+                                now!=null && now.timestamp>prior &&
+                                    (if(ns==null) now.aeMode==CaptureResult.CONTROL_AE_MODE_ON
+                                     else now.manual && matchesShutter(now.shutter,ns)) -> done(true)
+                                SystemClock.elapsedRealtime()>=end -> done(false)
+                                else -> handler.postDelayed(this,25)
+                            }
+                        }
+                    })
+                }
+            },executor)
+        }
+        apply(requested) { applied ->
+            if(applied) {
+                manualShutter=requested
+                automaticExposure=if(requested==null) null else reference
+                adjustingCamera=false
+                result.success(report())
+            } else apply(previous) { restored ->
+                adjustingCamera=false
+                if(!restored) closeCamera()
+                result.error("shutter_failed",if(restored) "镜头未回报所选快门，已恢复原设置"
+                    else "快门与回退均未获镜头确认；相机已关闭，请重新连接",null)
+            }
+        }
     }
 
     private fun adjustCamera(args: Map<*, *>?, exposureOnly: Boolean, result: MethodChannel.Result, antiBandingOnly:Boolean=false) {
@@ -551,8 +660,12 @@ class MainActivity : FlutterActivity() {
         try {
             val index = if (exposureOnly) (args?.get("index") as? Int) else null
             val mode = if (antiBandingOnly) (args?.get("mode") as? Int) else null
-            val action = if (exposureOnly || antiBandingOnly) null else meteringAction(
-                (args?.get("u") as Number).toDouble(), (args["v"] as Number).toDouble(), false)
+            if(manualShutter!=null && (exposureOnly || antiBandingOnly)) {
+                result.error("manual_shutter","请先恢复自动快门再调整曝光补偿或防条带",null); return
+            }
+            val point=if(exposureOnly || antiBandingOnly) null else
+                (args?.get("u") as Number).toDouble() to (args["v"] as Number).toDouble()
+            val action=point?.let { (u,v) -> meteringAction(u,v,true,focusOnly=true) }
             if (exposureOnly) {
                 val state = camera.cameraInfo.exposureState
                 require(state.isExposureCompensationSupported) { "此相机不支持曝光补偿" }
@@ -560,8 +673,9 @@ class MainActivity : FlutterActivity() {
             } else if (antiBandingOnly) {
                 require(mode in antiBandingModes) { "当前镜头不支持该防条带模式" }
             } else require(camera.cameraInfo.isFocusMeteringSupported(requireNotNull(action))) { "此相机不支持点按对焦" }
-            val wasTuned = tuned
+            val wasTuned = ae==CaptureResult.CONTROL_AE_STATE_LOCKED && manualShutter==null
             tuned = false
+            if(point!=null) heldFocus=null
             adjustingCamera = true
             val apply = {
                 if (token != generation) finish("相机会话已改变")
@@ -579,7 +693,9 @@ class MainActivity : FlutterActivity() {
                 } else {
                     val future = camera.cameraControl.startFocusAndMetering(requireNotNull(action))
                     future.addListener({
-                        finish(if (runCatching { future.get().isFocusSuccessful }.getOrDefault(false)) null else "未确认对焦，请对准仪器后重试")
+                        val success=runCatching { future.get().isFocusSuccessful }.getOrDefault(false)
+                        if(token==generation && success) heldFocus=point
+                        finish(if(success) null else "未确认对焦，请对准仪器后重试")
                     }, executor)
                 }
             }
@@ -599,13 +715,17 @@ class MainActivity : FlutterActivity() {
             tuned = false
             verifiedShutter = null
             val info = Camera2CameraInfo.from(camera.cameraInfo)
-            if (info.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) != true) {
+            val manual=manualShutter!=null
+            val selectedFocus=heldFocus
+            var retainFocus=selectedFocus!=null && af==CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
+            if (!manual && info.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) != true) {
                 detail = "相机不支持 AE 锁定"; result.success(report()); return
             }
             val action = meteringAction(
-                ((roi["l"] as Number).toDouble() + (roi["r"] as Number).toDouble()) / 2,
-                ((roi["t"] as Number).toDouble() + (roi["b"] as Number).toDouble()) / 2, true)
-            if (!camera.cameraInfo.isFocusMeteringSupported(action)) {
+                selectedFocus?.first ?: ((roi["l"] as Number).toDouble() + (roi["r"] as Number).toDouble()) / 2,
+                selectedFocus?.second ?: ((roi["t"] as Number).toDouble() + (roi["b"] as Number).toDouble()) / 2,
+                true,focusOnly=manual || selectedFocus!=null)
+            if (!retainFocus && !camera.cameraInfo.isFocusMeteringSupported(action)) {
                 detail = "该相机不支持 ROI 点调焦/测光，真实采集仍禁用"
                 result.success(report()); return
             }
@@ -622,12 +742,16 @@ class MainActivity : FlutterActivity() {
                     tuning = false
                     tuned = success
                     detail = message
-                    if (!success) { setAeLock(false); camera.cameraControl.cancelFocusAndMetering() }
+                    if (!success) {
+                        if(!manual) setAeLock(false)
+                        if(selectedFocus==null) camera.cameraControl.cancelFocusAndMetering()
+                    }
                 }
                 result.success(report())
             }
             var focusResult: androidx.camera.core.FocusMeteringResult? = null
             var focusFinished = false
+            val requestTimestamp=sensorExposure?.timestamp ?: Long.MIN_VALUE
             var lockRequested = false
             var lastTimestamp = Long.MIN_VALUE
             var consecutive = 0
@@ -638,13 +762,13 @@ class MainActivity : FlutterActivity() {
                     if(lockRequested) {
                         val capture=reportedLockedCapture
                         if(capture==null) { consecutive=0; previous=null }
-                        else if(capture.timestamp>lastTimestamp) {
+                        else if(capture.timestamp>lastTimestamp && capture.timestamp>requestTimestamp) {
                             lastTimestamp=capture.timestamp
                             consecutive=if(capture.shutter==previous) consecutive+1 else 1
                             previous=capture.shutter
                             if(consecutive>=3) {
                                 verifiedShutter=capture.shutter
-                                finish(true, "AF/AE 已锁定；快门 ${capture.shutter.exposureNs/1_000_000.0} ms，ISO ${capture.shutter.iso}")
+                                finish(true, "${if(manual) "AF/手动曝光" else "AF/AE"} 已锁定；快门 ${capture.shutter.exposureNs/1_000_000.0} ms，ISO ${capture.shutter.iso}")
                                 return
                             }
                         }
@@ -652,24 +776,31 @@ class MainActivity : FlutterActivity() {
                     if (SystemClock.elapsedRealtime() >= end || (focusFinished && focusResult?.isFocusSuccessful != true)) {
                         finish(false, "未确认 AF/AE、快门和 ISO 稳定锁定，请重试"); return
                     }
-                    if (!lockRequested && focusResult?.isFocusSuccessful == true &&
-                        af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED && ae == CaptureResult.CONTROL_AE_STATE_CONVERGED) {
+                    if (!lockRequested && (retainFocus || focusResult?.isFocusSuccessful == true) &&
+                        af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED &&
+                        (manual || ae in listOf(CaptureResult.CONTROL_AE_STATE_CONVERGED,CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED))) {
                         lockRequested = true
                         lastTimestamp=reportedLockedCapture?.timestamp ?: Long.MIN_VALUE
-                        setAeLock(true)
+                        if(!manual) setAeLock(true)
                     }
                     handler.postDelayed(this, 40)
                 }
             }
-            val unlock = setAeLock(false)
-            unlock.addListener({
-                if (token == generation && attempt == tuneGeneration && tuning) {
-                    runCatching { unlock.get() }.onSuccess {
-                        val focus = camera.cameraControl.startFocusAndMetering(action)
-                        focus.addListener({ focusResult = runCatching { focus.get() }.getOrNull(); focusFinished = true }, executor)
-                    }.onFailure { focusFinished = true }
-                }
-            }, executor)
+            fun focusIfNeeded() {
+                if(retainFocus && af==CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED) return
+                retainFocus=false
+                runCatching { camera.cameraControl.startFocusAndMetering(action) }.onSuccess { focus ->
+                    focus.addListener({ focusResult=runCatching { focus.get() }.getOrNull(); focusFinished=true },executor)
+                }.onFailure { focusFinished=true }
+            }
+            if(manual) focusIfNeeded() else {
+                val unlock=setAeLock(false)
+                unlock.addListener({
+                    if(token==generation && attempt==tuneGeneration && tuning) {
+                        runCatching { unlock.get() }.onSuccess { focusIfNeeded() }.onFailure { focusFinished=true }
+                    }
+                },executor)
+            }
             handler.post(verify)
         } catch (e: Exception) { tuning = false; result.error("tune_failed", e.message, null) }
     }
@@ -782,6 +913,10 @@ class MainActivity : FlutterActivity() {
         future.addListener({
             if (generation != token) result.error("camera_lost", "变焦时相机会话已关闭", null)
             else runCatching { future.get() }.onSuccess {
+                if(heldFocus!=null) {
+                    heldFocus=null // The preview coordinate system changed; ask the user to pick again.
+                    camera.cameraControl.cancelFocusAndMetering()
+                }
                 finish()
                 result.success(report())
             }.onFailure { error ->
@@ -970,6 +1105,8 @@ class MainActivity : FlutterActivity() {
                 val cropRegions=arrayOfNulls<Map<String,Any>>(frames.size)
                 val glyphCounts=IntArray(frames.size)
                 val cropAngles=arrayOfNulls<Int>(frames.size)
+                val rowFits=arrayOfNulls<IntegerRow.Fit>(frames.size)
+                val rowLocators=arrayOfNulls<String>(frames.size)
                 val rectified=arrayOfNulls<ScreenPixels>(frames.size)
                 val sourceQuad=arrayOfNulls<Any>(frames.size)
                 val frameReject=arrayOfNulls<String>(frames.size)
@@ -996,15 +1133,29 @@ class MainActivity : FlutterActivity() {
                         hit?.let { p to lock.pose.relativeHit(it,lock.box) }
                     } else emptyList()
                     if(integer!=null) {
-                        for((i,source) in frames.withIndex()) {
-                            val fit=IntegerRow.follow(source.screenPixels(region,turns,160,exact=true),integer.fit) { SystemClock.elapsedRealtime()<roiEnd }
+                        val withinBudget={ SystemClock.elapsedRealtime()<roiEnd }
+                        val pixels=frames.map { it.screenPixels(region,turns,160,exact=true) }
+                        val fits=IntegerRow.trackRound(pixels,integer.fit,withinBudget)
+                        for((i,tracked) in fits.withIndex()) {
+                            val fit=tracked.fit
                             if(fit==null) { frameReject[i]="integer_row_incomplete_or_shifted"; continue }
+                            rowFits[i]=fit
+                            rowLocators[i]=when {
+                                tracked.recovered -> "segmented_recovery"
+                                led -> "segmented_three"
+                                else -> "connected_ink"
+                            }
                             cropAngles[i]=fit.pose.angle
                             val cropRegion=innerRegion(region,turns,fit.quad())
                             cropRegions[i]=cropRegion
                             sourceQuad[i]=cropRegion["quad"]
                             rectified[i]=fit.crop()
                             glyphCounts[i]=fit.digits
+                        }
+                        if(!led) for((i,fit) in rowFits.withIndex()) {
+                            if(fit!=null && rowFits.any { it!=null && IntegerRow.looksTruncated(fit,it) }) {
+                                frameReject[i]="suspected_leading_digit_dropout"
+                            }
                         }
                         integer.misses=if(rectified.all { it==null }) integer.misses+1 else 0
                         if(integer.misses>=2) {
@@ -1023,7 +1174,7 @@ class MainActivity : FlutterActivity() {
                     val signal=shapes.map { fit -> fit?.let { (pix,hit)-> hit.digits.indices.map { DigitRow.oneOrSeven(pix.w,pix.h,pix.rgb,hit,it) } } }
                     val segments=shapes.map { fit -> fit?.let { (pix,hit) -> DigitRow.decodeSegments(pix.w,pix.h,pix.rgb,hit) } }
                     segmentTexts=segments
-                    val order=if(strict) frames.indices.filter { shapes[it]!=null }.sortedWith(compareByDescending<Int> { segments[it]!=null }.thenByDescending { shapes[it]!!.second.score }) else if(auto) frames.indices.filter { rectified[it]!=null } else frames.indices.toList()
+                    val order=if(strict) frames.indices.filter { shapes[it]!=null }.sortedWith(compareByDescending<Int> { segments[it]!=null }.thenByDescending { shapes[it]!!.second.score }) else if(auto) frames.indices.filter { rectified[it]!=null }.sortedBy { frameReject[it]!=null } else frames.indices.toList()
                     for (i in order) {
                         val left=roiEnd-SystemClock.elapsedRealtime()
                         if (left < 20 || (candidate.count { it["skipped"]!=true } >= 2 && left < 55)) break
@@ -1055,8 +1206,9 @@ class MainActivity : FlutterActivity() {
                         val decoded=ScreenReadConsensus.decide(candidate.mapIndexed { i,row ->
                             val text=row["text"] as String
                             val shapeOk=!auto || IntegerRow.accepts(text,glyphCounts[i])
-                            if(!shapeOk && row["skipped"]!=true) frameReject[i]="ocr_digit_count_mismatch"
-                            ScreenReadConsensus.Candidate(text,(row["confidence"] as Number).toDouble(),row["error"]==null && row["skipped"]!=true && shapeOk)
+                            if(!shapeOk && row["skipped"]!=true && frameReject[i]==null) frameReject[i]="ocr_digit_count_mismatch"
+                            ScreenReadConsensus.Candidate(text,(row["confidence"] as Number).toDouble(),
+                                row["error"]==null && row["skipped"]!=true && shapeOk && frameReject[i]==null)
                         },low)
                         pick=decoded.winner; reason=decoded.reason
                         if(pick>=0) {
@@ -1065,6 +1217,9 @@ class MainActivity : FlutterActivity() {
                         } else if(auto) {
                             held=true
                             if(rectified.all { it==null }) reason="当前周期没有拍到完整数字行"
+                            else if(frameReject.any { it=="suspected_leading_digit_dropout" }) {
+                                reason="部分帧疑似缺失首位，完整帧读数未达成一致"
+                            }
                         }
                     }
                 }
@@ -1074,7 +1229,7 @@ class MainActivity : FlutterActivity() {
                     val info=frameInfo[i]+mapOf("index" to i,"adopted" to (i==pick),"ocrMs" to frameMillis[i],
                         "text" to candidate[i]["text"],"confidence" to candidate[i]["confidence"],
                         "segmentText" to segmentTexts.getOrNull(i),
-                        "angleDegrees" to (row?.lock?.pose?.angle ?: cropAngles[i]),"rowLocator" to (if(led) "segmented_three" else if(auto) "connected_ink" else null),"glyphCount" to glyphCounts[i].takeIf { it>0 },"sourceQuad" to sourceQuad[i],"transform" to (row?.lock?.pose?.kind ?: cropAngles[i]?.let { if(it==0) "identity" else "rotation" }),
+                        "angleDegrees" to (row?.lock?.pose?.angle ?: cropAngles[i]),"rowLocator" to rowLocators[i],"glyphCount" to glyphCounts[i].takeIf { it>0 },"sourceQuad" to sourceQuad[i],"transform" to (row?.lock?.pose?.kind ?: cropAngles[i]?.let { if(it==0) "identity" else "rotation" }),
                         "rejectReason" to (frameReject[i] ?: when {
                             inner==null -> "pose_not_confirmed"
                             candidate[i]["skipped"]==true -> "not_selected_for_inference_or_budget"
@@ -1095,7 +1250,7 @@ class MainActivity : FlutterActivity() {
                             mapOf("modelImage" to (ref["outerImage"] as String).replace("-outer.png","-model.png")) else emptyMap())
                     } else info
                 }
-                val base= mapOf("deviceId" to id,"text" to if(pick>=0) finalText else
+                val base= mapOf("deviceId" to id,"text" to if(pick>=0) finalText else if(auto && !led) "" else
                     (candidate.firstOrNull { it["skipped"]!=true }?.get("text") as? String ?: ""),
                     "confidence" to if(pick>=0) candidate[pick].getValue("confidence") else 0.0,
                     "diagnostics" to mapOf("ocrPipeline" to SCREEN_PIPELINE,"outerRoi" to region,"innerRoi" to selectedInner,
@@ -1129,6 +1284,11 @@ class MainActivity : FlutterActivity() {
         lastSampleSensorNs = Long.MIN_VALUE
         verifiedShutter = null
         reportedLockedCapture = null
+        sensorExposure = null
+        shutterLimits = null
+        manualShutter = null
+        automaticExposure = null
+        heldFocus = null
         synchronized(frameExposure) { frameExposure.clear() }
         zoomBarrierNs = 0L
         zoomInFlight = false
