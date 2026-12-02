@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:drift/native.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pm25_capture/capture.dart';
 import 'package:pm25_capture/domain.dart';
@@ -22,6 +23,62 @@ class SlowSource extends DemoSource {
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  test(
+    'segmented three-digit ROI round-trips without replacing legacy mode',
+    () {
+      const roi = Roi('DEV01', .1, .2, .4, .5, readMode: RoiReadMode.ledThree);
+      expect(roi.toJson()['readMode'], 'ledThree');
+      final restored = Roi.fromJson(roi.toJson());
+      expect(restored.readMode, RoiReadMode.ledThree);
+      expect(restored.usesInner, isTrue);
+      expect(restored.screen3, isFalse);
+      expect(
+        Roi.fromJson(roi.withReadMode(RoiReadMode.fixedThree).toJson()).screen3,
+        isTrue,
+      );
+    },
+  );
+
+  test(
+    'discarded ROI preview response cannot restore an old green frame',
+    () async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final response = Completer<Map<String, Object?>>();
+      final source = NativeSource();
+      final calls = <MethodCall>[];
+      messenger.setMockMethodCallHandler(NativeSource.channel, (call) {
+        calls.add(call);
+        return response.future;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(NativeSource.channel, null),
+      );
+      const box = Roi('DEV01', .1, .2, .4, .5);
+      var current = true;
+      final pending = source.prepareRows(
+        [box],
+        preview: true,
+        refresh: true,
+        canApply: () => current,
+      );
+      source.clearInnerRows();
+      current = false;
+      response.complete({
+        'innerRois': [box.toJson()],
+        'innerTurns': 0,
+        'innerGeometry': 'old',
+      });
+      await pending;
+      expect(calls.single.arguments['preview'], true);
+      expect(calls.single.arguments['refresh'], true);
+      expect(source.innerRois, isEmpty);
+      expect(source.innerGeometry, isNull);
+    },
+  );
+
   test('physical OCR direction does not rotate the portrait preview', () {
     for (var turns = 0; turns < 4; turns++) {
       final state = CameraState({

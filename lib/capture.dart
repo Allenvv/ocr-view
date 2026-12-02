@@ -140,13 +140,27 @@ class NativeSource implements CaptureSource {
   int? innerTurns;
   String? innerGeometry;
 
-  Future<void> prepareRows(List<Roi> rois) async {
+  void clearInnerRows() {
+    innerRois = const [];
+    innerTurns = null;
+    innerGeometry = null;
+  }
+
+  Future<void> prepareRows(
+    List<Roi> rois, {
+    bool preview = false,
+    bool refresh = false,
+    bool Function()? canApply,
+  }) async {
     final data = await channel
         .invokeMapMethod<String, Object?>('prepareRows', {
           'rois': rois.map((roi) => roi.toJson()).toList(),
           'sessionId': _sessionId,
+          'preview': preview,
+          'refresh': refresh,
         })
         .timeout(const Duration(seconds: 4));
+    if (canApply?.call() == false) return;
     innerTurns = data?['innerTurns'] as int?;
     innerGeometry = data?['innerGeometry'] as String?;
     innerRois = [

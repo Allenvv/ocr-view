@@ -4,7 +4,7 @@ import kotlin.math.*
 
 /** Find the complete oriented row in source space, then sample only that quadrilateral. */
 internal object IntegerRow {
-    data class Fit(val pose:RowPose,val raster:ScreenPixels,val box:DigitRow.Box,val digits:Int,val score:Double) {
+    data class Fit(val pose:RowPose,val raster:ScreenPixels,val box:DigitRow.Box,val digits:Int,val score:Double,val led:Boolean=false) {
         fun quad()=pose.quad(box,raster)
         fun crop()=ScreenPixels(box.w,box.h,IntArray(box.w*box.h) { i ->
             val x=box.l+i%box.w+.5; val y=box.t+i/box.w+.5
@@ -129,21 +129,58 @@ internal object IntegerRow {
     }
 
     fun follow(source:ScreenPixels,anchor:Fit,withinBudget:()->Boolean):Fit? {
-        val ink=components(source)
+        if(!withinBudget()) return null
+        val ink=if(anchor.led) emptyList() else components(source)
+        val led=if(anchor.led) LedRow.mask(source) else null
+        if(anchor.led && led==null) return null
         val base=anchor.pose.angle
         var best:Fit?=null
         for(delta in listOf(0,-4,4,-8,8,-12,12)) {
             if(!withinBudget()) break
-            val fit=locate(source,ink,base+delta)?.takeIf { sameRow(anchor,it) } ?: continue
+            val fit=(if(led==null) locate(source,ink,base+delta) else LedRow.locate(source,led,base+delta))
+                ?.takeIf { sameRow(anchor,it) && (!anchor.led || sameLedExtent(anchor,it)) } ?: continue
             if(fit.score>(best?.score ?: Double.NEGATIVE_INFINITY)) best=fit
             if(delta==0 && fit.digits==anchor.digits && fit.score>=anchor.score-.08) break
         }
         return best
     }
 
-    fun probe(source:ScreenPixels):Fit? {
+    fun probe(source:ScreenPixels,led:Boolean=false):Fit? {
+        if(led) {
+            val mask=LedRow.mask(source) ?: return null
+            return LedRow.angles.mapNotNull { LedRow.locate(source,mask,it) }.maxByOrNull { it.score }
+        }
         val ink=components(source)
         return angles.mapNotNull { locate(source,ink,it) }.maxByOrNull { it.score }
+    }
+
+    private fun sameLedExtent(a:Fit,b:Fit):Boolean {
+        val u=a.quad(); val v=b.quad()
+        val span=u.maxOf { it.first }-u.minOf { it.first }
+        return a.digits==b.digits && abs(u.maxOf { it.first }-v.maxOf { it.first })<=span*.25 &&
+            (v.maxOf { it.first }-v.minOf { it.first })>=span*.66
+    }
+
+    fun confirmLed(images:List<ScreenPixels>,order:List<Int> = LedRow.angles,withinBudget:()->Boolean):Fit? {
+        if(images.size<2 || !withinBudget()) return null
+        val inputs=images.mapNotNull { image -> LedRow.mask(image)?.let { image to it } }
+        if(inputs.size<2) return null
+        var best:Fit?=null
+        var score=Double.NEGATIVE_INFINITY
+        for(angle in order) {
+            if(!withinBudget()) break
+            val seen=mutableListOf<Fit>()
+            for((image,mask) in inputs) {
+                if(!withinBudget()) break
+                val fit=LedRow.locate(image,mask,angle) ?: continue
+                for(other in seen) if(sameRow(other,fit) && sameLedExtent(other,fit) && sameLedExtent(fit,other)) {
+                    val mean=(fit.score+other.score)/2
+                    if(mean>score) { best=fit; score=mean }
+                }
+                seen.add(fit)
+            }
+        }
+        return best
     }
 
     fun confirm(images:List<ScreenPixels>,order:List<Int> = angles,withinBudget:()->Boolean):Fit? {

@@ -18,7 +18,7 @@ String nextBatchNumber(DateTime now, Iterable<String> existing) {
 const samplingPeriods = [1000, 2000, 5000];
 const statuses = ['normal', 'review', 'failed'];
 
-enum RoiReadMode { fixedThree, autoInteger, outerOnly }
+enum RoiReadMode { fixedThree, autoInteger, ledThree, outerOnly }
 
 class Roi {
   final String device;
@@ -48,7 +48,8 @@ class Roi {
   Map<String, Object> toJson() => {
     'deviceId': device,
     'screen3': screen3,
-    if (readMode == RoiReadMode.autoInteger) 'readMode': 'autoInteger',
+    if (readMode == RoiReadMode.autoInteger || readMode == RoiReadMode.ledThree)
+      'readMode': readMode.name,
     'l': l,
     't': t,
     'r': r,
@@ -61,9 +62,11 @@ class Roi {
     (data['r'] as num).toDouble(),
     (data['b'] as num).toDouble(),
     screen3: data['screen3'] != false,
-    readMode: data['readMode'] == 'autoInteger'
-        ? RoiReadMode.autoInteger
-        : null,
+    readMode: switch (data['readMode']) {
+      'autoInteger' => RoiReadMode.autoInteger,
+      'ledThree' => RoiReadMode.ledThree,
+      _ => null,
+    },
     quad: [
       for (final xy in data['quad'] as List? ?? const [])
         ((xy[0] as num).toDouble(), (xy[1] as num).toDouble()),

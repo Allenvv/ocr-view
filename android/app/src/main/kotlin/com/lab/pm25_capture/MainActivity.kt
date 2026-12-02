@@ -58,7 +58,8 @@ class MainActivity : FlutterActivity() {
     private val searchOffset = mutableMapOf<String,Int>()
     private data class IntegerLock(val outer:Map<*,*>,val fit:IntegerRow.Fit,var inner:Map<String,Any>,var misses:Int=0)
     private val integers = mutableMapOf<String,IntegerLock>()
-    private fun autoInteger(roi:Map<*,*>) = roi["readMode"]=="autoInteger"
+    private fun ledThree(roi:Map<*,*>) = roi["readMode"]=="ledThree"
+    private fun autoInteger(roi:Map<*,*>) = roi["readMode"]=="autoInteger" || ledThree(roi)
     private fun fixedThree(roi:Map<*,*>) = !autoInteger(roi) && roi["screen3"]!=false
     private val rows = mutableMapOf<String,RowLock>()
 
@@ -87,10 +88,15 @@ class MainActivity : FlutterActivity() {
     private val handler by lazy { android.os.Handler(mainLooper) }
     @Volatile private var af: Int? = null
     @Volatile private var ae: Int? = null
+    private data class Shutter(val exposureNs: Long, val iso: Int)
+    private data class LockedCapture(val timestamp: Long, val shutter: Shutter)
+    @Volatile private var reportedLockedCapture: LockedCapture? = null
+    @Volatile private var verifiedShutter: Shutter? = null
     @Volatile private var tuned = false
     private var tuning = false
     private var tuneGeneration = 0
-    private val locked get() = tuned && af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED && ae == CaptureResult.CONTROL_AE_STATE_LOCKED
+    private val locked get() = tuned && verifiedShutter != null && verifiedShutter == reportedLockedCapture?.shutter &&
+        af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED && ae == CaptureResult.CONTROL_AE_STATE_LOCKED
     private val profiles by lazy {
         runCatching { JSONArray(assets.open("accepted-profiles.json").bufferedReader().use { it.readText() }) }.getOrElse { JSONArray() }
     }
@@ -321,6 +327,8 @@ class MainActivity : FlutterActivity() {
             "modelAvailable" to modelAvailable, "modelLoading" to modelLoading, "modelProblem" to modelProblem, "modelInitializationMs" to modelInitializationMs,
             "ocrPipeline" to SCREEN_PIPELINE, "modelVersion" to model?.version, "modelSha256" to model?.sha256, "dictionarySha256" to model?.dictionarySha256, "runtimeVersion" to "1.22.0",
             "sessionId" to generation, "afState" to af, "aeState" to ae, "locked" to locked,
+            "lockedExposureNs" to verifiedShutter?.takeIf { locked }?.exposureNs,
+            "lockedIso" to verifiedShutter?.takeIf { locked }?.iso,
             "cameraId" to activeLens?.key,
             "fingerprint" to android.os.Build.FINGERPRINT, "analysisWidth" to latest?.uprightWidth, "analysisHeight" to latest?.uprightHeight,
             "platform" to "Android CameraX", "device" to android.os.Build.MODEL,
@@ -418,6 +426,13 @@ class MainActivity : FlutterActivity() {
                         antiBanding = metadata.get(CaptureResult.CONTROL_AE_ANTIBANDING_MODE)
                         af = metadata.get(CaptureResult.CONTROL_AF_STATE)
                         ae = metadata.get(CaptureResult.CONTROL_AE_STATE)
+                        val time=metadata.get(CaptureResult.SENSOR_TIMESTAMP)
+                        val exposure=metadata.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                        val iso=metadata.get(CaptureResult.SENSOR_SENSITIVITY)
+                        if(af==CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED && ae==CaptureResult.CONTROL_AE_STATE_LOCKED &&
+                            time!=null && exposure!=null && exposure>0 && iso!=null && iso>0) {
+                            reportedLockedCapture=LockedCapture(time,Shutter(exposure,iso))
+                        } else reportedLockedCapture=null
                         if (tuned && !locked) tuned = false
                     }
                 })
@@ -582,6 +597,7 @@ class MainActivity : FlutterActivity() {
         try {
             if (tuning || adjustingCamera || zoomInFlight || captureFrozen) { result.error("busy", "相机正在调整或采集中", null); return }
             tuned = false
+            verifiedShutter = null
             val info = Camera2CameraInfo.from(camera.cameraInfo)
             if (info.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) != true) {
                 detail = "相机不支持 AE 锁定"; result.success(report()); return
@@ -613,18 +629,33 @@ class MainActivity : FlutterActivity() {
             var focusResult: androidx.camera.core.FocusMeteringResult? = null
             var focusFinished = false
             var lockRequested = false
+            var lastTimestamp = Long.MIN_VALUE
+            var consecutive = 0
+            var previous: Shutter? = null
             val verify = object : Runnable {
                 override fun run() {
                     if (token != generation || attempt != tuneGeneration) { result.error("camera_lost", "相机会话已改变", null); return }
-                    if (lockRequested && af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED && ae == CaptureResult.CONTROL_AE_STATE_LOCKED) {
-                        finish(true, "AF/AE 已确认锁定"); return
+                    if(lockRequested) {
+                        val capture=reportedLockedCapture
+                        if(capture==null) { consecutive=0; previous=null }
+                        else if(capture.timestamp>lastTimestamp) {
+                            lastTimestamp=capture.timestamp
+                            consecutive=if(capture.shutter==previous) consecutive+1 else 1
+                            previous=capture.shutter
+                            if(consecutive>=3) {
+                                verifiedShutter=capture.shutter
+                                finish(true, "AF/AE 已锁定；快门 ${capture.shutter.exposureNs/1_000_000.0} ms，ISO ${capture.shutter.iso}")
+                                return
+                            }
+                        }
                     }
                     if (SystemClock.elapsedRealtime() >= end || (focusFinished && focusResult?.isFocusSuccessful != true)) {
-                        finish(false, "AF/AE 未确认锁定，请重试"); return
+                        finish(false, "未确认 AF/AE、快门和 ISO 稳定锁定，请重试"); return
                     }
                     if (!lockRequested && focusResult?.isFocusSuccessful == true &&
                         af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED && ae == CaptureResult.CONTROL_AE_STATE_CONVERGED) {
                         lockRequested = true
+                        lastTimestamp=reportedLockedCapture?.timestamp ?: Long.MIN_VALUE
                         setAeLock(true)
                     }
                     handler.postDelayed(this, 40)
@@ -695,7 +726,7 @@ class MainActivity : FlutterActivity() {
         worker.execute {
             val sample = runCatching {
                 val pose=if(fixedThree(roi)) RowPose.locate(frame.screenPixels(roi,turns,160)) else null
-                val integer=if(autoInteger(roi)) IntegerRow.probe(frame.screenPixels(roi,turns,160,exact=true)) else null
+                val integer=if(autoInteger(roi)) IntegerRow.probe(frame.screenPixels(roi,turns,160,exact=true),ledThree(roi)) else null
                 val straight=integer?.crop() ?: pose?.let { it.image.crop(it.hit.box) }
                 val quad=integer?.quad() ?: pose?.let { it.pose.quad(it.hit.box,it.image) }
                 fun evaluate(enhanced: Boolean, corrected:ScreenPixels?=null): Map<String, Any> {
@@ -706,7 +737,7 @@ class MainActivity : FlutterActivity() {
                         "workerCpuMs" to SystemClock.currentThreadTimeMillis() - cpu)
                 }
                 val direct = evaluate(false)
-                val reading = if(straight==null) direct else evaluate(false,straight)
+                val reading = if(straight==null) direct else evaluate(false,if(ledThree(roi)) LedRow.recRaster(straight) else straight)
                 val enhanced = evaluate(true)
                 val png = frame.diagnosticCrop(roi, turns)
                 reading + mapOf("image" to png, "frame" to info, "timestampMs" to frame.timestamp,
@@ -788,9 +819,11 @@ class MainActivity : FlutterActivity() {
             nextLocate[id]=now+900
             val images=frames.map { it.screenPixels(outer,turns,160,exact=auto) }
             if(auto) {
-                val angles=IntegerRow.angles
+                val angles=if(ledThree(outer)) LedRow.angles else IntegerRow.angles
                 val offset=searchOffset[id] ?: 0
-                val fit=IntegerRow.confirm(images,angles.drop(offset)+angles.take(offset)) { SystemClock.elapsedRealtime()<deadline }
+                val order=angles.drop(offset)+angles.take(offset)
+                val within={ SystemClock.elapsedRealtime()<deadline }
+                val fit=if(ledThree(outer)) IntegerRow.confirmLed(images,order,within) else IntegerRow.confirm(images,order,within)
                 if(fit==null) {
                     searchOffset[id]=(offset+6)%angles.size
                     continue
@@ -817,15 +850,21 @@ class MainActivity : FlutterActivity() {
         val epoch=poseEpoch
         val turns=currentOcrTurns()
         val barrier=maxOf(poseChangedNs,zoomBarrierNs,SystemClock.elapsedRealtimeNanos())
+        val preview=args?.get("preview")==true
         val rois=(args?.get("rois") as? List<*>)?.mapNotNull { it as? Map<*,*> }.orEmpty()
-        if (first==null || args?.get("sessionId")!=token || !locked || probeRunning || rois.size !in 1..8) {
-            result.error("prepare_unavailable","相机或锁定尚未就绪，无法定位数字行",null); return
+        if (first==null || !confirmedFrame(first) || args?.get("sessionId")!=token || (!preview && !locked) ||
+            captureFrozen || tuning || adjustingCamera || zoomInFlight || probeRunning || rois.size !in 1..8 || rois.any { it["deviceId"] !is String }) {
+            result.error("prepare_unavailable","相机未就绪或正在调整，无法确认数字行",null); return
         }
         probeRunning=true
         worker.execute {
-            rows.clear(); integers.clear(); nextLocate.clear(); searchOffset.clear()
             val key=geometry(token,epoch,first,turns)
+            if(rowGeometry!=key || args?.get("refresh")==true) { rows.clear(); integers.clear() }
             rowGeometry=key
+            nextLocate.clear(); searchOffset.clear()
+            val current=rois.associateBy { it["deviceId"] }
+            rows.entries.removeAll { current[it.key]!=it.value.outer }
+            integers.entries.removeAll { current[it.key]!=it.value.outer }
             val frames=mutableListOf<LumaFrame>()
             val end=SystemClock.elapsedRealtime()+500
             while (frames.size<3 && generation==token && poseEpoch==epoch && SystemClock.elapsedRealtime()<end) {
@@ -835,11 +874,23 @@ class MainActivity : FlutterActivity() {
                     (frames.isEmpty() || next.sensorTimeNs-frames.last().sensorTimeNs>=(if(frames.size==1) 23_000_000L else 42_000_000L))) frames.add(next)
                 else SystemClock.sleep(5)
             }
-            locateRows(frames,rois,turns,SystemClock.elapsedRealtime()+1500)
+            val locateEnd=SystemClock.elapsedRealtime()+1500
+            if(!preview) {
+                rows.clear() // The legacy fixed-three lock retains its original post-tune confirmation.
+                integers.entries.removeAll { (_,lock) ->
+                    // Recheck a preview reference on post-tune frames. Full search is only for missing anchors.
+                    frames.count { frame ->
+                        IntegerRow.follow(frame.screenPixels(lock.outer,turns,160,exact=true),lock.fit) {
+                            SystemClock.elapsedRealtime()<locateEnd
+                        }!=null
+                    }<2
+                }
+            }
+            locateRows(frames,rois,turns,locateEnd)
             val inner=rows.values.map { it.inner }+integers.values.map { it.inner }
             runOnUiThread {
                 probeRunning=false
-                if (token!=generation || epoch!=poseEpoch || turns!=currentOcrTurns() || latest?.let { geometry(token,epoch,it,turns) }!=key || !locked) result.error("prepare_changed","定位期间相机、方向或锁定发生变化",null)
+                if (token!=generation || epoch!=poseEpoch || turns!=currentOcrTurns() || latest?.let { geometry(token,epoch,it,turns) }!=key || (!preview && !locked)) result.error("prepare_changed","定位期间相机、方向或锁定发生变化",null)
                 else result.success(mapOf("innerRois" to inner,"innerTurns" to turns,"innerGeometry" to key.joinToString(":")))
             }
         }
@@ -904,7 +955,6 @@ class MainActivity : FlutterActivity() {
             val roundTime=frames[frames.size/2].timestamp
             val evidenceKey=(args["evidenceKey"] as? String)?.takeIf { Regex("[0-9a-f]{32}").matches(it) }
             val slot=(args["scheduledAtMs"] as? Number)?.toLong()
-            val acceptedIntegers=mutableSetOf<String>()
             for ((roiIndex,region) in validRois.withIndex()) {
                 if (generation!=token || poseEpoch!=epoch) break
                 val id=region["deviceId"] as String
@@ -913,6 +963,7 @@ class MainActivity : FlutterActivity() {
                 val roiEnd=SystemClock.elapsedRealtime()+workLeft/remainingRois
                 val strict=fixedThree(region)
                 val auto=autoInteger(region)
+                val led=ledThree(region)
                 val row=rows[id]?.takeIf { it.outer==region }
                 val integer=integers[id]?.takeIf { it.outer==region }
                 val inner=when { strict -> row?.inner; auto -> integer?.inner; else -> region }
@@ -958,7 +1009,7 @@ class MainActivity : FlutterActivity() {
                         integer.misses=if(rectified.all { it==null }) integer.misses+1 else 0
                         if(integer.misses>=2) {
                             integers.remove(id)
-                            searchOffset[id]=IntegerRow.angles.indexOf(integer.fit.pose.angle).coerceAtLeast(0)
+                            searchOffset[id]=(if(led) LedRow.angles else IntegerRow.angles).indexOf(integer.fit.pose.angle).coerceAtLeast(0)
                         }
                     }
                     if (strict && row!=null) {
@@ -975,10 +1026,10 @@ class MainActivity : FlutterActivity() {
                     val order=if(strict) frames.indices.filter { shapes[it]!=null }.sortedWith(compareByDescending<Int> { segments[it]!=null }.thenByDescending { shapes[it]!!.second.score }) else if(auto) frames.indices.filter { rectified[it]!=null } else frames.indices.toList()
                     for (i in order) {
                         val left=roiEnd-SystemClock.elapsedRealtime()
-                        if (left < 20 || (candidate.any { it["skipped"]!=true } && left < 75)) break
+                        if (left < 20 || (candidate.count { it["skipped"]!=true } >= 2 && left < 55)) break
                         val tick=SystemClock.elapsedRealtimeNanos()
                         val tap:((ScreenPixels)->Unit)?=if(evidenceKey!=null && slot!=null) ({ inputPng[i]=it }) else null
-                        val raw=rec.recognize(frames[i],cropRegions[i] ?: inner,turns,evidence=tap,rectified=rectified[i])
+                        val raw=rec.recognize(frames[i],cropRegions[i] ?: inner,turns,evidence=tap,rectified=if(led) rectified[i]?.let(LedRow::recRaster) else rectified[i])
                         frameMillis[i]=(SystemClock.elapsedRealtimeNanos()-tick)/1_000_000
                         candidate[i]=raw
                         if(!strict) continue
@@ -1010,7 +1061,7 @@ class MainActivity : FlutterActivity() {
                         pick=decoded.winner; reason=decoded.reason
                         if(pick>=0) {
                             finalText=candidate[pick]["text"] as String
-                            cropRegions[pick]?.let { if(integer!=null) { integer.inner=it; acceptedIntegers.add(id) } }
+                            cropRegions[pick]?.let { if(integer!=null) integer.inner=it }
                         } else if(auto) {
                             held=true
                             if(rectified.all { it==null }) reason="当前周期没有拍到完整数字行"
@@ -1023,7 +1074,7 @@ class MainActivity : FlutterActivity() {
                     val info=frameInfo[i]+mapOf("index" to i,"adopted" to (i==pick),"ocrMs" to frameMillis[i],
                         "text" to candidate[i]["text"],"confidence" to candidate[i]["confidence"],
                         "segmentText" to segmentTexts.getOrNull(i),
-                        "angleDegrees" to (row?.lock?.pose?.angle ?: cropAngles[i]),"glyphCount" to glyphCounts[i].takeIf { it>0 },"sourceQuad" to sourceQuad[i],"transform" to (row?.lock?.pose?.kind ?: cropAngles[i]?.let { if(it==0) "identity" else "rotation" }),
+                        "angleDegrees" to (row?.lock?.pose?.angle ?: cropAngles[i]),"rowLocator" to (if(led) "segmented_three" else if(auto) "connected_ink" else null),"glyphCount" to glyphCounts[i].takeIf { it>0 },"sourceQuad" to sourceQuad[i],"transform" to (row?.lock?.pose?.kind ?: cropAngles[i]?.let { if(it==0) "identity" else "rotation" }),
                         "rejectReason" to (frameReject[i] ?: when {
                             inner==null -> "pose_not_confirmed"
                             candidate[i]["skipped"]==true -> "not_selected_for_inference_or_budget"
@@ -1053,7 +1104,7 @@ class MainActivity : FlutterActivity() {
                 val reading=if(pick<0) base+("error" to (reason ?: "采样预算不足")) else base
                 readings.add(if(snapshot && pick<0) reading+(frame.snapshot(region,turns)?.let { mapOf("snapshot" to it) } ?: emptyMap()) else reading)
             }
-            val innerRows=rows.values.map { it.inner }+integers.values.filter { it.outer["deviceId"] in acceptedIntegers }.map { it.inner }
+            val innerRows=rows.values.map { it.inner }+integers.values.map { it.inner }
             runOnUiThread {
                 probeRunning = false
                 if (generation == token) lastSampleSensorNs = frames.last().sensorTimeNs
@@ -1076,6 +1127,8 @@ class MainActivity : FlutterActivity() {
         adjustingCamera = false
         captureFrozen = false
         lastSampleSensorNs = Long.MIN_VALUE
+        verifiedShutter = null
+        reportedLockedCapture = null
         synchronized(frameExposure) { frameExposure.clear() }
         zoomBarrierNs = 0L
         zoomInFlight = false

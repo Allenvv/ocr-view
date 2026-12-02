@@ -452,7 +452,10 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
   CaptureSource? source;
   CameraState? camera;
   CaptureLoop? loop;
-  Timer? cameraPoll;
+  Timer? cameraPoll, rowPreviewTimer;
+  Future<void>? rowPreviewInFlight;
+  int rowPreviewRevision = 0;
+  String? rowPreviewMessage;
   bool polling = false;
   CaptureConfig config = const CaptureConfig();
   List<DataRowMap> records = [], trend = [], latest = [];
@@ -469,6 +472,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
   bool traceField = hardwareValidation;
   String roiModeLabel(RoiReadMode mode) => switch (mode) {
     RoiReadMode.autoInteger => '自动整数 · 位数可变',
+    RoiReadMode.ledThree => '数码管三位 · 保留前导零',
     RoiReadMode.fixedThree => '固定三位整数屏 · 缺位不入库',
     RoiReadMode.outerOnly => '通用外框 · 允许小数',
   };
@@ -585,7 +589,17 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
                     next.blockers(rois, config.period),
                     camera?.blockers(rois, config.period),
                   ))) {
+            final changedGeometry =
+                next.data['analysisGeometry'] !=
+                camera?.data['analysisGeometry'];
             setState(() => camera = next);
+            if (changedGeometry &&
+                status == 0 &&
+                !adjusting &&
+                next.data['newFrameConfirmed'] == true &&
+                rois.any((r) => r.usesInner)) {
+              queueRowPreview();
+            }
           }
         } catch (_) {
           /* Reconnect is available from the editor. */
@@ -625,7 +639,71 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
     }
   }
 
+  void queueRowPreview({bool refresh = false}) {
+    rowPreviewTimer?.cancel();
+    final input = source;
+    if (!Platform.isAndroid || status != 0 || input is! NativeSource) return;
+    final revision = ++rowPreviewRevision;
+    input.clearInnerRows();
+    final draft = List<Roi>.of(rois.where((r) => r.usesInner && r.valid));
+    setState(() => rowPreviewMessage = draft.isEmpty ? null : '等待确认数字行…');
+    if (draft.isEmpty) return;
+    rowPreviewTimer = Timer(const Duration(milliseconds: 280), () async {
+      await rowPreviewInFlight;
+      if (!mounted ||
+          revision != rowPreviewRevision ||
+          status != 0 ||
+          source != input) {
+        return;
+      }
+      if (busy || adjusting || camera?.texture == null) {
+        setState(() => rowPreviewMessage = '请在相机就绪后重新确认裁切');
+        return;
+      }
+      final geometry = camera?.data['analysisGeometry'];
+      bool current() =>
+          mounted &&
+          !leaving &&
+          status == 0 &&
+          source == input &&
+          revision == rowPreviewRevision &&
+          geometry == camera?.data['analysisGeometry'];
+      Future<void> check() async {
+        try {
+          await input.prepareRows(
+            draft,
+            preview: true,
+            refresh: refresh,
+            canApply: current,
+          );
+          if (!current()) return;
+          final missing = draft.where(
+            (r) => !activeInner.any((x) => x.device == r.device),
+          );
+          setState(
+            () => rowPreviewMessage = missing.isEmpty
+                ? '请核对绿色裁切框是否包含整行数字'
+                : '未定位：${missing.map((r) => r.device).join('、')}，请调整外框后重试',
+          );
+        } catch (_) {
+          if (current()) {
+            setState(() => rowPreviewMessage = '未能确认裁切，请保持相机稳定后重试');
+          }
+        }
+      }
+
+      final request = check();
+      rowPreviewInFlight = request;
+      await request;
+      if (rowPreviewInFlight == request) rowPreviewInFlight = null;
+    });
+  }
+
   Future<void> start() async {
+    rowPreviewTimer?.cancel();
+    rowPreviewRevision++;
+    await rowPreviewInFlight;
+    if (!mounted || leaving) return;
     final input = source;
     if (input == null || !validRois(rois)) {
       throw StateError('请至少配置一个合法且设备编号不重复的 ROI');
@@ -663,12 +741,33 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
                 !input.innerRois.any((r) => r.device == roi.device),
           )
           .toList();
-      if (missing.isNotEmpty) {
-        setState(() {});
-        notice(
-          context,
-          '${missing.map((r) => r.device).join('、')} 将自动重试定位；其余 ROI 继续采集',
+      if (rois.any((roi) => roi.usesInner)) {
+        final found = rois.where(
+          (roi) => roi.usesInner && !missing.contains(roi),
         );
+        setState(
+          () => rowPreviewMessage = missing.isEmpty
+              ? '请核对绿色裁切框是否包含整行数字'
+              : '未定位：${missing.map((r) => r.device).join('、')}',
+        );
+        final ok = await confirm(
+          context,
+          '确认数字行裁切',
+          [
+            if (found.isNotEmpty)
+              '${found.map((r) => r.device).join('、')}：请核对绿色框是否包住完整数字。',
+            if (missing.isNotEmpty)
+              '${missing.map((r) => r.device).join('、')} 尚未定位。可返回调整外框，或继续采集并自动重试未定位项。',
+          ].join('\n'),
+        );
+        if (!ok || !mounted || leaving) return;
+        state = await input.state();
+        if (!mounted || leaving) return;
+        camera = state;
+        if (input.innerGeometry != state.data['analysisGeometry'] ||
+            !state.allows(rois, config.period)) {
+          throw StateError('确认期间相机坐标或锁定发生变化，请重新确认裁切');
+        }
       }
       if (traceField) {
         final key = const Uuid().v4().replaceAll('-', '');
@@ -770,6 +869,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
   void dispose() {
     updateOrientationPolicy(reset: true);
     cameraPoll?.cancel();
+    rowPreviewTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     final current = loop;
     if (current != null) {
@@ -850,6 +950,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
         selected = -1;
         lensReview = true;
       });
+      queueRowPreview();
     }
   }
 
@@ -1065,6 +1166,11 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
               ),
             if (camera?.data['antiBanding'] case final int mode)
               Text('防条带：${antiBandingName(mode)}（相机回报）'),
+            if ((camera?.data['lockedExposureNs'], camera?.data['lockedIso'])
+                case (final int shutter, final int iso))
+              Text(
+                '已锁快门 ${(shutter / 1000000).toStringAsFixed(2)} ms · ISO $iso',
+              ),
             const SizedBox(height: 12),
             if (startBlockers.isEmpty)
               const Text('已就绪，可以开始。')
@@ -1287,6 +1393,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
           children: [
             for (final mode in [
               RoiReadMode.autoInteger,
+              RoiReadMode.ledThree,
               RoiReadMode.fixedThree,
               RoiReadMode.outerOnly,
             ])
@@ -1299,6 +1406,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
       );
       if (mode != null && mounted) {
         setState(() => rois = [...rois]..[n] = rois[n].withReadMode(mode));
+        queueRowPreview();
       }
       return;
     }
@@ -1317,12 +1425,14 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
           rois = next;
           selected = n;
         });
+        queueRowPreview();
       });
     } else if (i >= rois.length) {
       setState(() {
         rois = [...rois]..removeAt(i - rois.length);
         selected = -1;
       });
+      queueRowPreview();
     } else {
       setState(() => selected = i);
     }
@@ -1827,6 +1937,7 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
                           rois[i] = r.withReadMode(rois[i].readMode);
                         }
                       });
+                      queueRowPreview();
                     },
             ),
             if (adjusting)
@@ -1877,6 +1988,21 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
                         ),
                       ),
                     if (busy) const LinearProgressIndicator(),
+                    if (!adjusting && rowPreviewMessage != null)
+                      IgnorePointer(
+                        child: panel(
+                          Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 3,
+                            ),
+                            child: Text(
+                              rowPreviewMessage!,
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                          ),
+                        ),
+                      ),
                     const Spacer(),
                     Align(
                       alignment: Alignment.bottomCenter,
@@ -1914,6 +2040,17 @@ class _BatchPageState extends State<BatchPage> with WidgetsBindingObserver {
                                         }),
                                   icon: const Icon(Icons.tune),
                                   label: Text(adjusting ? '完成调整' : '调整'),
+                                ),
+                              if (Platform.isAndroid &&
+                                  !adjusting &&
+                                  camera?.texture != null &&
+                                  rois.any((r) => r.usesInner))
+                                TextButton.icon(
+                                  onPressed: busy
+                                      ? null
+                                      : () => queueRowPreview(refresh: true),
+                                  icon: const Icon(Icons.crop_rotate, size: 19),
+                                  label: const Text('确认裁切'),
                                 ),
                               if (!adjusting) startButton,
                             ],
